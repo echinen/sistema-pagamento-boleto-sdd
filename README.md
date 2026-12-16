@@ -1,6 +1,6 @@
 # Pagamento assíncrono de boletos
 
-Fundação de um monólito modular em Java 21 e Spring Boot 3.5.16. A aplicação cria a estrutura do banco e os tópicos Kafka. Ainda não há rotas de negócio, consumidores ou processamento de pagamentos.
+Monólito modular em Java 21 e Spring Boot 3.5.16. A consulta de boletos é síncrona e usa somente dados fictícios. A infraestrutura inicializa PostgreSQL e Kafka. A consulta não persiste dados nem publica mensagens.
 
 - [Guia de desenvolvimento](AGENTS.md)
 - [Escopo e critérios de aceite](docs/specs/001-fundacao/spec.md)
@@ -55,3 +55,21 @@ Em 16/12/2026, com JDK 21, Maven 3.9.11 e Docker Compose v5.8.1, `docker compose
 - KafkaTopicsIT confirmou os mesmos IDs dos quatro tópicos após reiniciar o contexto Kafka, com três partições e uma réplica cada.
 
 A consulta direta ao PostgreSQL confirmou os três schemas e uma única V1 bem-sucedida. A CLI do Kafka confirmou a topologia dos quatro tópicos. Os testes reiniciaram os contextos Spring e mantiveram os contêineres em execução.
+
+## 002 — Consulta de boleto
+
+[Especificação](docs/specs/002-boleto/spec.md) · [Plano](docs/specs/002-boleto/plan.md)
+
+Com a aplicação em execução, use o vetor bancário sintético da RFC.
+
+```sh
+curl -i http://localhost:8080/boletos/consulta \
+  -H 'Content-Type: application/json' \
+  -d '{"codigo":"00191234546789012345767890123457916660000030000"}'
+```
+
+A resposta 200 contém o código de barras de 44 dígitos, Empresa Simulada, R$ 300,00 e vencimento em 20/12/2026. Envie o código como texto para preservar zeros iniciais. Formato inválido retorna 400. DV ou regra inválida retorna 422. Ambos usam application/problem+json.
+
+Boleto.normalize mantém os DVs da representação original. Boleto.validate verifica os campos ou blocos, recompõe o código, confere o DV geral e devolve dados imutáveis. O vencimento bancário assume o ciclo de 22/02/2025. Referências e valores bancários abertos simulam R$ 100,00. A consulta não confirma registro ou possibilidade de pagamento real.
+
+Em 16/12/2026, `mvn test` passou com 16 testes. `mvn clean verify` passou com os mesmos 16 e mais 17 de integração. O incremento acrescentou 15 testes de domínio e 15 de MVC, cobrindo os nove vetores da RFC. O JAR também respondeu 200, 400 e 422 em chamadas HTTP locais.
