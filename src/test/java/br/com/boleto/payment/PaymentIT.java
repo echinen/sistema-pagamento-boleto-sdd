@@ -27,7 +27,10 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
 @org.springframework.test.annotation.DirtiesContext
-@SpringBootTest(properties = "settlement.failure-barcode=81880000003000012341234567890123456789012345")
+@SpringBootTest(properties = {"settlement.failure-barcode=81880000003000012341234567890123456789012345",
+        "settlement.delay-response-barcode=81610000003000012341234567890123456789012345",
+        "settlement.response-delay-ms=8000", "payment.settlement-timeout-ms=3000",
+        "payment.reconciliation-poll-ms=100"})
 @AutoConfigureMockMvc
 class PaymentIT {
     private static final String LINE = "00191234546789012345767890123457916660000030000";
@@ -412,5 +415,115 @@ class PaymentIT {
                 .put("settlementId", state.equals("NOT_FOUND") ? null : settlement.toString())
                 .put("failureReason", state.equals("FAILED") ? "SETTLEMENT_FAILED" : null);
         processor.process(new Envelope(UUID.randomUUID(), saga, saga, cause, "SettlementStatusReported", data));
+    }
+
+    @Autowired SettlementReconciliationScheduler scheduler;
+
+    @Test
+    void lostResponseReconcilesBeforeTheOriginalArrives() throws Exception {
+        db.update("INSERT INTO balance.accounts(id,available_balance) VALUES (?,1000)", account);
+        UUID saga = id(submit("81610000003000012341234567890123456789012345"));
+        await().atMost(Duration.ofSeconds(30)).until(() -> db.queryForObject("""
+                SELECT count(*) FROM settlement.outbox_events
+                WHERE saga_id=? AND event_type='PaymentSettled' AND status='PENDING'
+                """, Integer.class, saga) == 1);
+        assertThat(payments.find(saga).status()).isEqualTo("LIQUIDACAO_ENVIADA");
+        assertThat(db.queryForObject("""
+                SELECT count(*) FROM balance.accounts WHERE id=? AND reserved_balance=300 AND available_balance=700
+                """, Integer.class, account)).isOne();
+        await().atMost(Duration.ofSeconds(15)).until(() -> payments.find(saga).status().equals("CONCLUIDO"));
+        assertThat(count("processed_messages WHERE saga_id=? AND message_type='PaymentSettled'", saga)).isZero();
+        assertThat(count("processed_messages WHERE saga_id=? AND message_type='SettlementStatusReported'", saga)).isOne();
+        assertThat(count("saga_transitions WHERE saga_id=? AND reason='SETTLEMENT_TIMEOUT'", saga)).isOne();
+        assertThat(payments.find(saga).failureReason()).isNull();
+        assertThat(payments.find(saga).recoveryRequired()).isFalse();
+        await().atMost(Duration.ofSeconds(15)).until(() ->
+                count("processed_messages WHERE saga_id=? AND message_type='PaymentSettled'", saga) == 1);
+        assertThat(payments.find(saga).status()).isEqualTo("CONCLUIDO");
+        for (String type : new String[]{"SettlePayment", "QuerySettlement", "ConfirmBalance"}) {
+            assertThat(count("outbox_events WHERE saga_id=? AND event_type=?", saga, type)).isOne();
+        }
+        assertThat(count("outbox_events WHERE saga_id=? AND event_type='ReleaseBalance'", saga)).isZero();
+        assertFinancialResult(saga, "SETTLED", "CONFIRMED", 700);
+    }
+
+    @Test
+    void queryTimeoutsStopAtThreeAndLateSuccessStillResolves() {
+        tx.executeWithoutResult(transaction -> {
+            UUID saga = payments.submit(key, account, LINE).summary().sagaId();
+            processor.process(Envelope.parse(mapper, saga.toString(), envelope(saga,"ValidatePayment"), "payment.commands"));
+            processor.process(Envelope.parse(mapper, saga.toString(), envelope(saga,"PaymentValidated"), "saga.results"));
+            var reserve = Envelope.parse(mapper, saga.toString(), envelope(saga,"ReserveBalance"), "balance.commands");
+            processor.process(new Envelope(UUID.randomUUID(), saga, saga, reserve.id(), "BalanceReserved",
+                    mapper.createObjectNode().put("reservationId", UUID.randomUUID().toString())));
+            var original = Envelope.parse(mapper, saga.toString(), envelope(saga,"SettlePayment"), "settlement.commands");
+            var stale = new SettlementReconciliationScheduler.Due(saga, processor.load(saga).version(), 0, false, original.id(), saga);
+            String expire = "UPDATE payment.saga_steps SET deadline_at=now() WHERE saga_id=? AND step_number=3";
+            db.update(expire, saga);
+            scheduler.poll();
+            for (int attempt=1; attempt<=3; attempt++) {
+                db.update(expire, saga);
+                scheduler.poll();
+                assertThat(count("outbox_events WHERE saga_id=? AND event_type='QuerySettlement'", saga)).isEqualTo(attempt);
+                assertThat(count("saga_steps WHERE saga_id=? AND step_number=3 AND attempts=?", saga, attempt)).isOne();
+                db.update("UPDATE payment.outbox_events SET status='PUBLISHED' WHERE saga_id=? AND event_type='QuerySettlement'", saga);
+                scheduler.poll();
+                if (attempt < 3) {
+                    assertThat(count("""
+                            saga_steps WHERE saga_id=? AND step_number=3
+                              AND next_attempt_at>=now()+attempts*interval '1 second'
+                            """, saga)).isOne();
+                    db.update("UPDATE payment.saga_steps SET next_attempt_at=now() WHERE saga_id=? AND step_number=3", saga);
+                    scheduler.poll();
+                }
+            }
+            scheduler.poll();
+            assertThat(payments.find(saga).recoveryRequired()).isTrue();
+            assertThat(payments.find(saga).failureReason()).isEqualTo("SETTLEMENT_OUTCOME_UNKNOWN");
+            assertThat(payments.find(saga).steps().get(2).failureReason()).isEqualTo("RECONCILIATION_RETRY_EXHAUSTED");
+            assertThat(count("outbox_events WHERE saga_id=? AND event_type IN ('ReleaseBalance','ConfirmBalance')", saga)).isZero();
+            processor.process(new Envelope(UUID.randomUUID(), saga, saga, original.id(), "PaymentSettled",
+                    mapper.createObjectNode().put("settlementId", UUID.randomUUID().toString())
+                            .put("settledAt", java.time.Instant.now().toString())));
+            scheduler.reconcile(stale);
+            assertThat(payments.find(saga).status()).isEqualTo("LIQUIDADO");
+            assertThat(payments.find(saga).recoveryRequired()).isFalse();
+            assertThat(count("outbox_events WHERE saga_id=? AND event_type='QuerySettlement'", saga)).isEqualTo(3);
+            assertThat(count("outbox_events WHERE saga_id=? AND event_type='ConfirmBalance'", saga)).isOne();
+            transaction.setRollbackOnly();
+        });
+    }
+
+    @Test
+    void concurrentTimeoutLosesToCommittedSettlementResult() throws Exception {
+        db.update("INSERT INTO balance.accounts(id,available_balance) VALUES (?,1000)", account);
+        UUID saga = id(submit("81610000003000012341234567890123456789012345"));
+        await().atMost(Duration.ofSeconds(30)).until(() -> db.queryForObject("""
+                SELECT count(*) FROM settlement.outbox_events
+                WHERE saga_id=? AND event_type='PaymentSettled' AND status='PENDING'
+                """, Integer.class, saga) == 1);
+        var raw = db.queryForObject("""
+                SELECT payload::text FROM settlement.outbox_events WHERE saga_id=? AND event_type='PaymentSettled'
+                """, String.class, saga);
+        var result = Envelope.parse(mapper, saga.toString(), raw, "saga.results");
+        var due = new SettlementReconciliationScheduler.Due(saga, processor.load(saga).version(),
+                0, false, result.cause(), result.correlation());
+        try (var pool = Executors.newSingleThreadExecutor()) {
+            var timeout = tx.execute(status -> {
+                processor.process(result);
+                int blocker = db.queryForObject("SELECT pg_backend_pid()", Integer.class);
+                var pending = pool.submit(() -> tx.executeWithoutResult(ignored -> scheduler.reconcile(due)));
+                await().atMost(Duration.ofSeconds(2)).until(() -> db.queryForObject("""
+                        SELECT EXISTS(SELECT FROM pg_stat_activity WHERE ?=ANY(pg_blocking_pids(pid))
+                            AND query LIKE '%UPDATE payment.saga_instances%')
+                        """, Boolean.class, blocker));
+                return pending;
+            });
+            timeout.get(5, TimeUnit.SECONDS);
+        }
+        await().atMost(Duration.ofSeconds(15)).until(() -> payments.find(saga).status().equals("CONCLUIDO"));
+        assertThat(count("outbox_events WHERE saga_id=? AND event_type='QuerySettlement'", saga)).isZero();
+        assertThat(count("outbox_events WHERE saga_id=? AND event_type='ConfirmBalance'", saga)).isOne();
+        assertFinancialResult(saga, "SETTLED", "CONFIRMED", 700);
     }
 }

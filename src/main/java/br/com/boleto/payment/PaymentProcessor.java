@@ -6,6 +6,7 @@ import br.com.boleto.boleto.Boleto;
 import br.com.boleto.boleto.InvalidBoleto;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.dao.OptimisticLockingFailureException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
@@ -17,6 +18,8 @@ import java.util.UUID;
 @Service
 class PaymentProcessor {
     private static final Logger log = LoggerFactory.getLogger(PaymentProcessor.class);
+    @Value("${payment.settlement-timeout-ms:10000}")
+    private long settlementTimeoutMs;
     private final JdbcTemplate db;
     private final SagaStore store;
     private final OutboxPublisher outbox;
@@ -165,8 +168,8 @@ class PaymentProcessor {
         store.history(m.saga(), "SAGA", 3, "SALDO_RESERVADO", "LIQUIDACAO_ENVIADA", "SettlePayment", null);
         db.update("""
                 INSERT INTO payment.saga_steps(id,saga_id,step_number,step_name,status,started_at,deadline_at)
-                VALUES (?, ?, 3, 'LIQUIDAR', 'EXECUTANDO', now(), now()+interval '10 seconds')
-                """, UUID.randomUUID(), m.saga());
+                VALUES (?, ?, 3, 'LIQUIDAR', 'EXECUTANDO', now(), now()+?*interval '1 millisecond')
+                """, UUID.randomUUID(), m.saga(), settlementTimeoutMs);
         store.history(m.saga(), "STEP", 3, null, "EXECUTANDO", "SettlePayment", null);
         var data = db.queryForMap("SELECT barcode,amount FROM payment.payments WHERE id=?", saga.payment());
         outbox.enqueue(m.saga(), m.correlation(), m.id(), "SettlePayment", "settlement.commands", data);
@@ -175,7 +178,8 @@ class PaymentProcessor {
     private void applySettlement(Envelope m, Saga saga) {
         if (!"LIQUIDACAO_ENVIADA".equals(saga.status()) || saga.step() != 3
                 || !"EXECUTANDO".equals(saga.stepStatus())) {
-            log.info("sagaId={} messageId={} reasonCode=LATE_SETTLEMENT_RESULT", m.saga(), m.id());
+            log.info("sagaId={} correlationId={} messageId={} step=3 reasonCode=LATE_SETTLEMENT_RESULT",
+                    m.saga(), m.correlation(), m.id());
             return;
         }
         boolean report = m.type().equals("SettlementStatusReported");
@@ -206,9 +210,17 @@ class PaymentProcessor {
                     WHERE id=? AND version=? AND status='LIQUIDACAO_ENVIADA' AND current_step=3
                     """, id, m.saga(), saga.version()));
             checkVersion(db.update("""
-                    UPDATE payment.saga_steps SET reconciliation_required=true,failure_reason='SETTLEMENT_OUTCOME_UNKNOWN'
+                    UPDATE payment.saga_steps SET reconciliation_required=true,
+                      failure_reason=CASE WHEN recovery_required THEN failure_reason ELSE 'SETTLEMENT_OUTCOME_UNKNOWN' END,
+                      next_attempt_at=CASE WHEN NOT recovery_required AND next_attempt_at IS NULL
+                        AND ?=(SELECT id FROM payment.outbox_events WHERE saga_id=? AND event_type='QuerySettlement'
+                               ORDER BY created_at DESC LIMIT 1)
+                        THEN clock_timestamp()+CASE WHEN attempts>=3 THEN 0 ELSE attempts END*interval '1 second'
+                        ELSE next_attempt_at END
                     WHERE saga_id=? AND step_number=3 AND status='EXECUTANDO'
-                    """, m.saga()));
+                    """, m.cause(), m.saga(), m.saga()));
+            log.info("sagaId={} correlationId={} step=3 reasonCode=RECONCILIATION_PENDING outcome={}",
+                    m.saga(), m.correlation(), outcome);
             store.history(m.saga(), "SAGA", 3, saga.status(), target, m.type(), outcome);
             return;
         }
@@ -221,6 +233,11 @@ class PaymentProcessor {
                     failure_reason=?,version=version+1,updated_at=clock_timestamp()
                 WHERE id=? AND version=? AND status='LIQUIDACAO_ENVIADA' AND current_step=3
                 """, target, next, id, reason, m.saga(), saga.version()));
+        if (report || db.queryForObject("SELECT reconciliation_required FROM payment.saga_steps WHERE saga_id=? AND step_number=3",
+                Boolean.class, m.saga())) {
+            log.info("sagaId={} correlationId={} step=3 reasonCode=RECONCILIATION_RESOLVED outcome={}",
+                    m.saga(), m.correlation(), outcome);
+        }
         finishStep(m, saga, settled, reason);
         store.history(m.saga(), "SAGA", 3, saga.status(), target, m.type(), reason);
         store.step(m.saga(), next, settled ? "CONFIRMAR" : "LIBERAR", m.type());

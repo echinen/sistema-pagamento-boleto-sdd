@@ -25,6 +25,11 @@ public abstract class Outbox {
     public record Event(UUID id, UUID saga, String type, String topic, String envelope, int attempts) {}
 
     public void enqueue(UUID saga, UUID correlation, UUID cause, String type, String topic, Map<String, ?> data) {
+        enqueueAfter(saga, correlation, cause, type, topic, data, 0);
+    }
+
+    public void enqueueAfter(UUID saga, UUID correlation, UUID cause, String type, String topic,
+                             Map<String, ?> data, long delayMs) {
         UUID id = UUID.randomUUID();
         var envelope = mapper.createObjectNode();
         envelope.put("messageId", id.toString()).put("messageType", type).put("messageVersion", 1)
@@ -32,9 +37,9 @@ public abstract class Outbox {
                 .put("causationId", cause == null ? null : cause.toString())
                 .put("occurredAt", Instant.now().toString()).set("payload", mapper.valueToTree(data));
         db.update("""
-                INSERT INTO %s(id,saga_id,event_type,topic,payload)
-                VALUES (?,?,?,?,?::jsonb)
-                """.formatted(table), id, saga, type, topic, envelope.toString());
+                INSERT INTO %s(id,saga_id,event_type,topic,payload,next_attempt_at)
+                VALUES (?,?,?,?,?::jsonb,clock_timestamp()+?*interval '1 millisecond')
+                """.formatted(table), id, saga, type, topic, envelope.toString(), delayMs);
         log.info("sagaId={} correlationId={} messageId={} messageType={} action=ENQUEUE", saga, correlation, id, type);
     }
 

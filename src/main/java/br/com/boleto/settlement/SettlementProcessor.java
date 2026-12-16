@@ -20,6 +20,10 @@ class SettlementProcessor {
     private final JdbcTemplate db;
     private final SettlementOutbox outbox;
     private final String failureBarcode;
+    @Value("${settlement.delay-response-barcode:}")
+    private String delayBarcode;
+    @Value("${settlement.response-delay-ms:30000}")
+    private long delayMs;
 
     SettlementProcessor(JdbcTemplate db, SettlementOutbox outbox,
                         @Value("${settlement.failure-barcode:}") String failureBarcode) {
@@ -66,8 +70,12 @@ class SettlementProcessor {
         if (saved == null) throw new IllegalStateException("MISSING_SETTLEMENT");
         if (!saved.barcode().equals(barcode) || saved.amount().compareTo(amount) != 0) return "CONFLICT";
         return switch (saved.status()) {
-            case "SETTLED" -> reply(m, "PaymentSettled",
-                    Map.of("settlementId", saved.id(), "settledAt", saved.settledAt().toString()));
+            case "SETTLED" -> {
+                long delay = inserted == 1 && barcode.equals(delayBarcode) ? delayMs : 0;
+                outbox.enqueueAfter(m.saga(), m.correlation(), m.id(), "PaymentSettled", "saga.results",
+                        Map.of("settlementId", saved.id(), "settledAt", saved.settledAt().toString()), delay);
+                yield "PaymentSettled";
+            }
             case "FAILED" -> reply(m, "SettlementFailed", Map.of("reason", saved.reason()));
             case "PROCESSING" -> "PROCESSING";
             default -> throw new IllegalStateException("INVALID_SETTLEMENT_STATE");

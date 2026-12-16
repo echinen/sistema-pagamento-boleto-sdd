@@ -103,7 +103,7 @@ A V2 cria seis tabelas em payment. O PostgreSQL arbitra a chave global com UNIQU
 
 O publisher local verifica pendências a cada 200 ms (payment.poll-ms), envia o envelope v1 com chave sagaId e aguarda o ACK fora da transação SQL. Reenvios mantêm messageId. A validação usa payment-command-consumer e o orquestrador usa saga-result-consumer. O consumidor confirma cada registro após commit. Duplicatas são esperadas. Os resultados de validação são conferidos contra o evento durável do próprio Payment.
 
-Cada ciclo de publicação tem até três tentativas com espera de 1 e 2 segundos. SUSPENDED preserva o evento e sinaliza recuperação no step ainda aberto. O consumidor interrompe o container afetado diante de mensagem inválida ou esgotamento das tentativas técnicas. Não há DLQ automática. O scheduler de recuperação de comandos lógicos e a reconciliação pertencem ao incremento 006.
+Cada ciclo de publicação tem até três tentativas com espera de 1 e 2 segundos. SUSPENDED preserva o evento e sinaliza recuperação no step ainda aberto. O consumidor interrompe o container afetado diante de mensagem inválida ou esgotamento das tentativas técnicas. Não há DLQ automática. O 006 automatiza apenas a reconciliação de liquidação.
 
 ### Verificação local
 
@@ -200,7 +200,7 @@ Consulte o caminho de Location pelo GET do 003 até COMPENSADO. Depois repita o 
 
 Uma única transação grava Inbox, decisão e Outbox. Apenas o vencedor do INSERT por saga_id executa o simulador. Redelivery do mesmo messageId não cria resposta adicional. Um novo ID para a mesma operação recupera o resultado persistido, inclusive o instante original. Mudar valor ou barcode para a mesma Saga registra CONFLICT sem nova movimentação.
 
-QuerySettlement usa o sagaId do envelope e payload vazio. A resposta SettlementStatusReported informa o estado salvo mesmo com a publicação original pendente. NOT_FOUND não cria registro. PROCESSING e NOT_FOUND mantêm a Saga pendente sem liberar saldo. Payment só aceita um resultado de consulta vinculado a um comando próprio. O 005 não agenda consultas nem automatiza a recuperação por timeout. O simulador local normalmente conclui na mesma transação. PROCESSING foi testado com um registro controlado.
+QuerySettlement usa o sagaId do envelope e payload vazio. A resposta SettlementStatusReported informa o estado salvo mesmo com a publicação original pendente. NOT_FOUND não cria registro. PROCESSING e NOT_FOUND mantêm a Saga pendente sem liberar saldo. Payment só aceita um resultado de consulta vinculado a um comando próprio. O 006 agenda a consulta em caso de timeout no step 3. O simulador local normalmente conclui na mesma transação. PROCESSING foi testado com um registro controlado.
 
 ```sql
 SELECT id, status, amount, failure_reason, settled_at
@@ -214,3 +214,47 @@ WHERE saga_id = '<UUID>' ORDER BY created_at;
 No Compose isolado, `mvn clean verify` passou em 36 testes unitários e 44 de integração. SettlementIT cobriu concorrência, consultas antes da publicação, divergência, rollback e preservação da decisão. PaymentIT cobriu os dois caminhos com Kafka e PostgreSQL, redelivery e respostas de consulta. Os testes de espera por consulta usaram fixtures transacionais sem agendador.
 
 Com o JAR e HTTP real, os dois POSTs retornaram 202 RECEBIDO. A conta iniciou com R$ 1.000,00. Na falha de R$ 300,00 o GET chegou a COMPENSADO com R$ 1.000,00 disponíveis. No sucesso de R$ 300,00 o GET chegou a CONCLUIDO com R$ 700,00 disponíveis. O reservado terminou zerado nos dois casos. Os históricos e os ACKs de publicação foram conferidos no PostgreSQL.
+
+## 006 — Cenário B: liquidação efetuada com resposta atrasada
+
+[Especificação](docs/specs/006-reconciliation/spec.md) · [Plano](docs/specs/006-reconciliation/plan.md)
+
+Use uma única instância e uma conta fictícia com pelo menos R$ 300 disponíveis. O atraso é desativado por padrão. Para reproduzir o caso, inicie o ambiente sem configurar falha definitiva para este mesmo boleto.
+
+```sh
+docker compose up -d --wait
+SETTLEMENT_DELAY_RESPONSE_BARCODE=81610000003000012341234567890123456789012345 mvn spring-boot:run
+```
+
+Em outro terminal, envie uma única solicitação e acompanhe o caminho de Location com o GET do 003.
+
+```sh
+curl -i http://localhost:8080/pagamentos \
+  -H 'Content-Type: application/json' -H "Idempotency-Key: $(uuidgen)" \
+  -d '{"contaId":"12b2d3e4-1234-4567-8901-123456789012","codigo":"81610000003000012341234567890123456789012345"}'
+```
+
+O Settlement grava SETTLED e posterga a primeira publicação de PaymentSettled em 30 s (SETTLEMENT_RESPONSE_DELAY_MS=30000). A consulta e os demais eventos continuam fluindo. No Kafka UI, filtre pela chave sagaId. Em settlement.commands deve haver SettlePayment seguido de QuerySettlement. Em saga.results procure SettlementStatusReported, BalanceConfirmed e depois a resposta original tardia. O GET pode passar rapidamente pela pendência. Confira também o histórico do 003.
+
+O scheduler de Payment verifica a cada segundo o prazo de 10 s contado da intenção de liquidação. Ao vencer, mantém LIQUIDACAO_ENVIADA e a reserva, registra SETTLEMENT_OUTCOME_UNKNOWN e envia a consulta via Outbox. A decisão, o contador e o prazo usam a mesma transação e a versão da Saga. Na reinicialização, prazos vencidos continuam elegíveis.
+
+Há até três consultas com prazo de 5 s cada e intervalos de 1 s e 2 s antes das repetições. Uma consulta PENDING ou SUSPENDED não é duplicada. PROCESSING e NOT_FOUND mantêm a espera. Após o limite, o GET indica recoveryRequired=true e o step 3 registra RECONCILIATION_RETRY_EXHAUSTED. A resposta conclusiva tardia ainda pode resolver a pendência. Timeout nunca gera outra liquidação nem libera saldo.
+
+```sql
+SELECT attempts, status, failure_reason, reconciliation_required, recovery_required,
+       deadline_at, next_attempt_at
+FROM payment.saga_steps WHERE saga_id = '<UUID>' AND step_number = 3;
+
+SELECT event_type, count(*) FROM payment.outbox_events
+WHERE saga_id = '<UUID>' GROUP BY event_type;
+```
+
+Os limites locais são payment.settlement-timeout-ms, payment.query-timeout-ms e payment.reconciliation-poll-ms. Para seguir a operação nos logs, use sagaId e correlationId. Os eventos incluem SETTLEMENT_TIMEOUT, RECONCILIATION_REQUESTED, QUERY_TIMEOUT, RECONCILIATION_PENDING, RECONCILIATION_RETRY_EXHAUSTED, RECONCILIATION_RESOLVED e LATE_SETTLEMENT_RESULT.
+
+### Limites do recorte aprovado
+
+A automação cobre apenas o step 3. A reexecução de comandos lógicos dos steps 1, 2, 4 e 5 da RFC §10 foi adiada. Após uma falha de comunicação, esses steps podem permanecer pendentes, inclusive em LIQUIDADO ou COMPENSANDO. Continuam os retries de transporte existentes. Não há reativação automática de Outbox suspenso, scripts administrativos ou recuperação genérica. A queda entre ACK e gravação de PUBLISHED e a indisponibilidade total do broker não foram injetadas neste incremento.
+
+### Evidência de reinício
+
+Em Compose isolado, o JAR foi encerrado após SETTLED, com PaymentSettled ainda PENDING. O prazo expirou com a aplicação parada. No reinício, o GET passou de LIQUIDACAO_ENVIADA a CONCLUIDO antes da publicação original. Após a chegada tardia havia um SettlePayment, um QuerySettlement, um ConfirmBalance e nenhum ReleaseBalance. A conta terminou com R$ 700 disponíveis e zero reservado sobre R$ 1.000 iniciais. Os logs verificados no reinício não continham o boleto, a conta ou a chave de idempotência do teste.

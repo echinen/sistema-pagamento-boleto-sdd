@@ -29,3 +29,10 @@ spring:
 
 settlement:
   failure-barcode: ${SETTLEMENT_FAILURE_BARCODE:}
+  delay-response-barcode: ${SETTLEMENT_DELAY_RESPONSE_BARCODE:}
+  response-delay-ms: ${SETTLEMENT_RESPONSE_DELAY_MS:30000}
+
+payment:
+  settlement-timeout-ms: 10000
+  query-timeout-ms: 5000
+  reconciliation-poll-ms: 1000
