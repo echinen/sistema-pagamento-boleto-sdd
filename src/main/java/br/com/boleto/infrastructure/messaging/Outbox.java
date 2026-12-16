@@ -22,7 +22,7 @@ public abstract class Outbox {
         this.table = schema + ".outbox_events";
     }
 
-    public record Event(UUID id, UUID saga, String type, String topic, String envelope, int attempts) {}
+    public record Event(UUID id, UUID saga, String correlation, String type, String topic, String envelope, int attempts) {}
 
     public void enqueue(UUID saga, UUID correlation, UUID cause, String type, String topic, Map<String, ?> data) {
         enqueueAfter(saga, correlation, cause, type, topic, data, 0);
@@ -45,11 +45,11 @@ public abstract class Outbox {
 
     List<Event> pending() {
         return db.query("""
-                SELECT id,saga_id,event_type,topic,payload::text,attempts FROM %s
+                SELECT id,saga_id,event_type,topic,payload::text,attempts,payload->>'correlationId' FROM %s
                 WHERE status='PENDING' AND next_attempt_at<=now()
                 ORDER BY next_attempt_at,created_at LIMIT 25
                 """.formatted(table), (rs, i) -> new Event(rs.getObject(1, UUID.class), rs.getObject(2, UUID.class),
-                rs.getString(3), rs.getString(4), rs.getString(5), rs.getInt(6)));
+                rs.getString(7), rs.getString(3), rs.getString(4), rs.getString(5), rs.getInt(6)));
     }
 
     public void record(Event event, boolean ack) {
@@ -62,8 +62,8 @@ public abstract class Outbox {
                 """.formatted(table), status, ack, ack ? null : "KAFKA_SEND_FAILED", status.equals("PENDING"),
                 event.id(), event.attempts());
         if (changed == 0) return;
-        log.info("sagaId={} messageId={} messageType={} attempt={} outboxStatus={}",
-                event.saga(), event.id(), event.type(), event.attempts() + 1, status);
+        log.info("sagaId={} correlationId={} messageId={} messageType={} attempt={} outboxStatus={}",
+                event.saga(), event.correlation(), event.id(), event.type(), event.attempts() + 1, status);
         if (!status.equals("PENDING")) afterDelivery(event, ack);
     }
 

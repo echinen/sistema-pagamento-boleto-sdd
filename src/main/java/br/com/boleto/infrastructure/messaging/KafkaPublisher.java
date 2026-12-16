@@ -47,8 +47,8 @@ class KafkaPublisher {
                 Thread.currentThread().interrupt();
                 throw interrupted;
             } catch (Exception failure) {
-                log.warn("sagaId={} messageId={} attempt={} reason=KAFKA_SEND_FAILED",
-                        event.saga(), event.id(), event.attempts() + 1);
+                log.warn("sagaId={} correlationId={} messageId={} attempt={} reason=KAFKA_SEND_FAILED",
+                        event.saga(), event.correlation(), event.id(), event.attempts() + 1);
                 tx.executeWithoutResult(ignored -> outbox.record(event, false));
                 continue;
             }

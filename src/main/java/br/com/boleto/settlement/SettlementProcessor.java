@@ -42,7 +42,7 @@ class SettlementProcessor {
                 VALUES (?,?,?,'RECEIVED') ON CONFLICT (message_id) DO NOTHING
                 """, m.id(), m.saga(), m.type());
         if (claimed == 0) {
-            log.info("sagaId={} messageId={} duplicate=true", m.saga(), m.id());
+            log.info("sagaId={} correlationId={} messageId={} duplicate=true", m.saga(), m.correlation(), m.id());
             return;
         }
         String outcome = switch (m.type()) {

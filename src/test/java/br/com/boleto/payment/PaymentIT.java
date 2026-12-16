@@ -202,7 +202,7 @@ class PaymentIT {
             String original = envelope(saga, "ValidatePayment");
             UUID message = Envelope.parse(mapper, saga.toString(), original, "payment.commands").id();
             for (int attempt = 0; attempt < 3; attempt++) {
-                var event = new OutboxPublisher.Event(message, saga, "ValidatePayment", "payment.commands", original, attempt);
+                var event = new OutboxPublisher.Event(message, saga, saga.toString(), "ValidatePayment", "payment.commands", original, attempt);
                 publisher.record(event, false);
                 assertThat(envelope(saga, "ValidatePayment")).isEqualTo(original);
                 if (attempt < 2) {
@@ -228,7 +228,7 @@ class PaymentIT {
             processor.process(command);
             var result = Envelope.parse(mapper, saga.toString(), envelope(saga, "PaymentValidated"), "saga.results");
             processor.process(result);
-            publisher.record(new OutboxPublisher.Event(command.id(), saga, command.type(), "payment.commands", raw, 0), true);
+            publisher.record(new OutboxPublisher.Event(command.id(), saga, command.correlation().toString(), command.type(), "payment.commands", raw, 0), true);
             assertThat(payments.find(saga).steps().getFirst().status()).isEqualTo("SUCESSO");
             assertThat(count("saga_transitions WHERE saga_id=? AND new_status='EXECUTANDO'", saga)).isZero();
             transaction.setRollbackOnly();

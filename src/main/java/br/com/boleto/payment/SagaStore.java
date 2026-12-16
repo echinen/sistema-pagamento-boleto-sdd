@@ -30,7 +30,8 @@ class SagaStore {
                 (saga_id,category,step_number,previous_status,new_status,event_type,reason)
                 VALUES (?,?,?,?,?,?,?)
                 """, saga, category, step, from, to, event, reason);
-        log.info("sagaId={} step={} category={} previousStatus={} newStatus={} messageType={} reasonCode={}",
-                saga, step, category, from, to, event, reason);
+        // PaymentService inicia a correlação da operação com o próprio sagaId.
+        log.info("sagaId={} correlationId={} step={} category={} previousStatus={} newStatus={} messageType={} reasonCode={}",
+                saga, saga, step, category, from, to, event, reason);
     }
 }

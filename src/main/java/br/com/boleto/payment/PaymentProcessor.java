@@ -34,7 +34,7 @@ class PaymentProcessor {
     public void process(Envelope message) {
         if (message.type().equals("SettlementStatusReported") && !Boolean.TRUE.equals(db.queryForObject(
                 "SELECT EXISTS(SELECT 1 FROM payment.saga_instances WHERE id=?)", Boolean.class, message.saga()))) {
-            log.warn("sagaId={} messageId={} reasonCode=UNKNOWN_SAGA", message.saga(), message.id());
+            log.warn("sagaId={} correlationId={} messageId={} reasonCode=UNKNOWN_SAGA", message.saga(), message.correlation(), message.id());
             return;
         }
         int inserted = db.update("""
@@ -147,7 +147,7 @@ class PaymentProcessor {
                 """, Boolean.class, m.cause(), m.saga(), command, m.correlation().toString(),
                 reservation, String.valueOf(reservation)));
         if (!expected) {
-            log.warn("sagaId={} messageId={} reasonCode=UNEXPECTED_BALANCE_RESULT", m.saga(), m.id());
+            log.warn("sagaId={} correlationId={} messageId={} reasonCode=UNEXPECTED_BALANCE_RESULT", m.saga(), m.correlation(), m.id());
             return;
         }
         String reason = rejected ? m.data().get("reason").asText() : null;
@@ -199,7 +199,7 @@ class PaymentProcessor {
                 """, UUID.class, m.saga(), m.cause(), report ? "QuerySettlement" : "SettlePayment",
                 m.correlation().toString(), id, id);
         if (reservations.isEmpty()) {
-            log.warn("sagaId={} messageId={} reasonCode=UNEXPECTED_SETTLEMENT_RESULT", m.saga(), m.id());
+            log.warn("sagaId={} correlationId={} messageId={} reasonCode=UNEXPECTED_SETTLEMENT_RESULT", m.saga(), m.correlation(), m.id());
             return;
         }
         String target = saga.settlementTarget(outcome);

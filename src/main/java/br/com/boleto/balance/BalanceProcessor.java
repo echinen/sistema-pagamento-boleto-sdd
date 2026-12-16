@@ -40,7 +40,7 @@ class BalanceProcessor {
         // The partial unique index serializes even requests for different accounts under one Saga.
         boolean first = claim(m, reserve);
         if (!first && (!reserve || !claim(m, false))) {
-            log.info("sagaId={} messageId={} duplicate=true", m.saga(), m.id());
+            log.info("sagaId={} correlationId={} messageId={} duplicate=true", m.saga(), m.correlation(), m.id());
             return;
         }
         Result result = switch (m.type()) {
