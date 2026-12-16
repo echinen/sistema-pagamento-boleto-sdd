@@ -26,3 +26,6 @@ spring:
       auto-offset-reset: earliest
     listener:
       ack-mode: record
+
+settlement:
+  failure-barcode: ${SETTLEMENT_FAILURE_BARCODE:}

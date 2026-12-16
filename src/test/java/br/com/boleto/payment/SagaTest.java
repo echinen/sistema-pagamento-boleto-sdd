@@ -58,4 +58,24 @@ class SagaTest {
             assertThat(waiting.balanceTarget(event)).isEqualTo("LIQUIDACAO_ENVIADA");
         }
     }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"PROCESSING", "NOT_FOUND"})
+    void inconclusiveReportsPreserveTheCurrentStep(String outcome) {
+        var waiting = new Saga(null, null, null, "LIQUIDACAO_ENVIADA", 3, "EXECUTANDO", 2);
+        assertThat(waiting.settlementTarget(outcome)).isEqualTo("LIQUIDACAO_ENVIADA");
+    }
+
+    @Test
+    void settlementRequiresTheCorrespondingBalanceResult() {
+        var waiting = new Saga(null, null, null, "LIQUIDACAO_ENVIADA", 3, "EXECUTANDO", 2);
+        assertThat(waiting.settlementTarget("SETTLED")).isEqualTo("LIQUIDADO");
+        assertThat(waiting.settlementTarget("FAILED")).isEqualTo("COMPENSANDO");
+        var paid = new Saga(null, null, null, "LIQUIDADO", 4, "EXECUTANDO", 3);
+        var releasing = new Saga(null, null, null, "COMPENSANDO", 5, "EXECUTANDO", 3);
+        assertThat(paid.balanceTarget("BalanceReleased")).isEqualTo("LIQUIDADO");
+        assertThat(releasing.balanceTarget("BalanceConfirmed")).isEqualTo("COMPENSANDO");
+        assertThat(paid.balanceTarget("BalanceConfirmed")).isEqualTo("CONCLUIDO");
+        assertThat(releasing.balanceTarget("BalanceReleased")).isEqualTo("COMPENSADO");
+    }
 }

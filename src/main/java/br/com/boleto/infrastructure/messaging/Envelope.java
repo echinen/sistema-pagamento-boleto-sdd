@@ -39,22 +39,28 @@ public record Envelope(UUID id, UUID saga, UUID correlation, UUID cause, String 
                     }
                     default -> throw new IllegalArgumentException();
                 }
+            } else if ("settlement.commands".equals(topic)) {
+                switch (type) {
+                    case "SettlePayment" -> validatePayment(data);
+                    case "QuerySettlement" -> require(data.isEmpty());
+                    default -> throw new IllegalArgumentException();
+                }
             } else {
                 require("saga.results".equals(topic));
                 switch (type) {
-                    case "PaymentValidated" -> {
-                        var amount = data.required("amount");
-                        require(data.size() == 2 && data.path("barcode").isTextual()
-                                && data.get("barcode").textValue().matches("[0-9]{44}")
-                                && amount.isNumber() && amount.decimalValue().signum() > 0
-                                && amount.decimalValue().stripTrailingZeros().scale() <= 2);
+                    case "PaymentValidated" -> validatePayment(data);
+                    case "PaymentSettled" -> {
+                        require(data.size() == 2);
+                        uuid(data.required("settlementId"));
+                        Instant.parse(data.required("settledAt").textValue());
                     }
+                    case "SettlementStatusReported" -> validateReport(data);
                     case "BalanceReserved", "BalanceConfirmed", "BalanceReleased" -> {
                         require(data.size() == 1);
                         uuid(data.required("reservationId"));
                     }
-                    case "PaymentRejected", "BalanceRejected" -> require(data.size() == 1 && data.path("reason").isTextual()
-                            && data.get("reason").textValue().matches("[A-Z][A-Z0-9_]{0,99}"));
+                    case "PaymentRejected", "BalanceRejected", "SettlementFailed" ->
+                            require(data.size() == 1 && reason(data.path("reason")));
                     default -> throw new IllegalArgumentException();
                 }
             }
@@ -63,6 +69,31 @@ public record Envelope(UUID id, UUID saga, UUID correlation, UUID cause, String 
         } catch (Exception invalid) {
             throw new IllegalArgumentException("INVALID_MESSAGE");
         }
+    }
+
+    private static void validatePayment(JsonNode data) {
+        var amount = data.required("amount");
+        require(data.size() == 2 && data.path("barcode").isTextual()
+                && data.get("barcode").textValue().matches("[0-9]{44}")
+                && amount.isNumber() && amount.decimalValue().signum() > 0
+                && amount.decimalValue().stripTrailingZeros().scale() <= 2);
+    }
+
+    private static boolean reason(JsonNode value) {
+        return value.isTextual() && value.textValue().matches("[A-Z][A-Z0-9_]{0,99}");
+    }
+
+    private static void validateReport(JsonNode data) {
+        require(data.size() == 3);
+        var id = data.required("settlementId");
+        var failure = data.required("failureReason");
+        String status = data.required("status").textValue();
+        switch (status) {
+            case "NOT_FOUND" -> require(id.isNull());
+            case "PROCESSING", "SETTLED", "FAILED" -> uuid(id);
+            default -> throw new IllegalArgumentException();
+        }
+        require("FAILED".equals(status) ? reason(failure) : failure.isNull());
     }
 
     private static UUID uuid(JsonNode field) {

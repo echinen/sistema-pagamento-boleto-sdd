@@ -29,6 +29,11 @@ class PaymentProcessor {
 
     @Transactional
     public void process(Envelope message) {
+        if (message.type().equals("SettlementStatusReported") && !Boolean.TRUE.equals(db.queryForObject(
+                "SELECT EXISTS(SELECT 1 FROM payment.saga_instances WHERE id=?)", Boolean.class, message.saga()))) {
+            log.warn("sagaId={} messageId={} reasonCode=UNKNOWN_SAGA", message.saga(), message.id());
+            return;
+        }
         int inserted = db.update("""
                 INSERT INTO payment.processed_messages(message_id,saga_id,message_type)
                 VALUES (?,?,?) ON CONFLICT (message_id) DO NOTHING
@@ -41,6 +46,9 @@ class PaymentProcessor {
             validate(message, saga);
         } else if (message.type().startsWith("Balance")) {
             applyBalance(message, saga);
+        } else if (message.type().equals("PaymentSettled") || message.type().equals("SettlementFailed")
+                || message.type().equals("SettlementStatusReported")) {
+            applySettlement(message, saga);
         } else if (saga.awaitingValidation()) {
             apply(message, saga);
         }
@@ -107,7 +115,8 @@ class PaymentProcessor {
         String outcome = valid ? "SUCESSO" : "FALHA";
         checkVersion(db.update("""
                 UPDATE payment.saga_steps SET status=?,failure_reason=?,finished_at=clock_timestamp(),
-                    started_at=coalesce(started_at,clock_timestamp()),deadline_at=NULL,recovery_required=false
+                    started_at=coalesce(started_at,clock_timestamp()),deadline_at=NULL,recovery_required=false,
+                    reconciliation_required=false,next_attempt_at=NULL
                 WHERE saga_id=? AND step_number=? AND status=?
                 """, outcome, reason, m.saga(), saga.step(), saga.stepStatus()));
         store.history(m.saga(), "STEP", saga.step(), saga.stepStatus(), outcome, m.type(), reason);
@@ -161,6 +170,62 @@ class PaymentProcessor {
         store.history(m.saga(), "STEP", 3, null, "EXECUTANDO", "SettlePayment", null);
         var data = db.queryForMap("SELECT barcode,amount FROM payment.payments WHERE id=?", saga.payment());
         outbox.enqueue(m.saga(), m.correlation(), m.id(), "SettlePayment", "settlement.commands", data);
+    }
+
+    private void applySettlement(Envelope m, Saga saga) {
+        if (!"LIQUIDACAO_ENVIADA".equals(saga.status()) || saga.step() != 3
+                || !"EXECUTANDO".equals(saga.stepStatus())) {
+            log.info("sagaId={} messageId={} reasonCode=LATE_SETTLEMENT_RESULT", m.saga(), m.id());
+            return;
+        }
+        boolean report = m.type().equals("SettlementStatusReported");
+        String outcome = switch (m.type()) {
+            case "PaymentSettled" -> "SETTLED";
+            case "SettlementFailed" -> "FAILED";
+            default -> m.data().get("status").asText();
+        };
+        UUID id = m.data().hasNonNull("settlementId")
+                ? UUID.fromString(m.data().get("settlementId").asText()) : null;
+        var reservations = db.queryForList("""
+                SELECT s.reservation_id FROM payment.saga_instances s
+                JOIN payment.outbox_events o ON s.id=o.saga_id
+                WHERE s.id=? AND o.id=? AND o.event_type=? AND o.payload->>'correlationId'=?
+                  AND s.reservation_id IS NOT NULL
+                  AND (s.settlement_id IS NULL OR ?::uuid IS NULL OR s.settlement_id=?)
+                """, UUID.class, m.saga(), m.cause(), report ? "QuerySettlement" : "SettlePayment",
+                m.correlation().toString(), id, id);
+        if (reservations.isEmpty()) {
+            log.warn("sagaId={} messageId={} reasonCode=UNEXPECTED_SETTLEMENT_RESULT", m.saga(), m.id());
+            return;
+        }
+        String target = saga.settlementTarget(outcome);
+        if (target.equals(saga.status())) {
+            checkVersion(db.update("""
+                    UPDATE payment.saga_instances SET settlement_id=coalesce(settlement_id,?),
+                      failure_reason='SETTLEMENT_OUTCOME_UNKNOWN',version=version+1,updated_at=clock_timestamp()
+                    WHERE id=? AND version=? AND status='LIQUIDACAO_ENVIADA' AND current_step=3
+                    """, id, m.saga(), saga.version()));
+            checkVersion(db.update("""
+                    UPDATE payment.saga_steps SET reconciliation_required=true,failure_reason='SETTLEMENT_OUTCOME_UNKNOWN'
+                    WHERE saga_id=? AND step_number=3 AND status='EXECUTANDO'
+                    """, m.saga()));
+            store.history(m.saga(), "SAGA", 3, saga.status(), target, m.type(), outcome);
+            return;
+        }
+
+        boolean settled = outcome.equals("SETTLED");
+        int next = settled ? 4 : 5;
+        String reason = settled ? null : m.data().get(report ? "failureReason" : "reason").asText();
+        checkVersion(db.update("""
+                UPDATE payment.saga_instances SET status=?,current_step=?,settlement_id=coalesce(settlement_id,?),
+                    failure_reason=?,version=version+1,updated_at=clock_timestamp()
+                WHERE id=? AND version=? AND status='LIQUIDACAO_ENVIADA' AND current_step=3
+                """, target, next, id, reason, m.saga(), saga.version()));
+        finishStep(m, saga, settled, reason);
+        store.history(m.saga(), "SAGA", 3, saga.status(), target, m.type(), reason);
+        store.step(m.saga(), next, settled ? "CONFIRMAR" : "LIBERAR", m.type());
+        outbox.enqueue(m.saga(), m.correlation(), m.id(), settled ? "ConfirmBalance" : "ReleaseBalance",
+                "balance.commands", Map.of("reservationId", reservations.getFirst()));
     }
 
     private void checkVersion(int rows) {

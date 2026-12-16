@@ -19,6 +19,18 @@ record Saga(UUID payment, UUID account, String code, String status, int step, St
         };
     }
 
+    String settlementTarget(String outcome) {
+        if (!"LIQUIDACAO_ENVIADA".equals(status) || step != 3 || !"EXECUTANDO".equals(stepStatus)) {
+            return status;
+        }
+        return switch (outcome) {
+            case "SETTLED" -> "LIQUIDADO";
+            case "FAILED" -> "COMPENSANDO";
+            case "PROCESSING", "NOT_FOUND" -> status;
+            default -> throw new IllegalArgumentException("UNEXPECTED_SETTLEMENT_STATUS");
+        };
+    }
+
     String transition(String event) {
         if (!awaitingValidation()) return status;
         return switch (event) {

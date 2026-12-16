@@ -27,7 +27,7 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
 @org.springframework.test.annotation.DirtiesContext
-@SpringBootTest
+@SpringBootTest(properties = "settlement.failure-barcode=81880000003000012341234567890123456789012345")
 @AutoConfigureMockMvc
 class PaymentIT {
     private static final String LINE = "00191234546789012345767890123457916660000030000";
@@ -83,26 +83,33 @@ class PaymentIT {
             assertThat(count("saga_instances s JOIN payment.payments p ON s.payment_id=p.id WHERE p.idempotency_key=?", key)).isOne();
             assertThat(submit(BARCODE).getResponse().getStatus()).isEqualTo(409);
             await().atMost(Duration.ofSeconds(35)).untilAsserted(() -> {
-                assertThat(count("outbox_events WHERE saga_id=? AND status='PUBLISHED'", saga)).isEqualTo(4);
+                assertThat(count("outbox_events WHERE saga_id=? AND status='PUBLISHED'", saga)).isEqualTo(5);
                 mvc.perform(get("/pagamentos/" + saga)).andExpect(status().isOk())
-                        .andExpect(jsonPath("$.status").value("LIQUIDACAO_ENVIADA"))
-                        .andExpect(jsonPath("$.currentStep").value(3))
+                        .andExpect(jsonPath("$.status").value("CONCLUIDO"))
+                        .andExpect(jsonPath("$.currentStep").value(4))
                         .andExpect(jsonPath("$.valor").value(300))
                         .andExpect(jsonPath("$.steps[0].status").value("SUCESSO"))
                         .andExpect(jsonPath("$.steps[1].step").value("RESERVAR"))
                         .andExpect(jsonPath("$.steps[1].status").value("SUCESSO"))
                         .andExpect(jsonPath("$.steps[2].step").value("LIQUIDAR"))
-                        .andExpect(jsonPath("$.steps[2].status").value("EXECUTANDO"))
+                        .andExpect(jsonPath("$.steps[2].status").value("SUCESSO"))
+                        .andExpect(jsonPath("$.steps[3].step").value("CONFIRMAR"))
+                        .andExpect(jsonPath("$.steps[3].status").value("SUCESSO"))
+                        .andExpect(jsonPath("$.steps.length()").value(4))
                         .andExpect(jsonPath("$.recoveryRequired").value(false));
             });
             assertThat(count("payments WHERE idempotency_key=? AND barcode=? AND amount=300", key, BARCODE)).isOne();
-            assertThat(count("processed_messages WHERE saga_id=?", saga)).isEqualTo(3);
-            assertThat(count("saga_transitions WHERE saga_id=? AND category='SAGA'", saga)).isEqualTo(4);
+            assertThat(count("processed_messages WHERE saga_id=?", saga)).isEqualTo(5);
+            assertThat(count("saga_transitions WHERE saga_id=? AND category='SAGA'", saga)).isEqualTo(6);
             assertThat(db.queryForList("""
                     SELECT new_status FROM payment.saga_transitions
                     WHERE saga_id=? AND category='SAGA' ORDER BY id
-                    """, String.class, saga)).containsExactly("RECEBIDO", "VALIDADO", "SALDO_RESERVADO", "LIQUIDACAO_ENVIADA");
-            assertThat(count("saga_instances WHERE id=? AND reservation_id IS NOT NULL AND settlement_id IS NULL", saga)).isOne();
+                    """, String.class, saga)).containsExactly("RECEBIDO", "VALIDADO", "SALDO_RESERVADO", "LIQUIDACAO_ENVIADA",
+                    "LIQUIDADO", "CONCLUIDO");
+            assertThat(count("saga_instances WHERE id=? AND reservation_id IS NOT NULL AND settlement_id IS NOT NULL", saga)).isOne();
+            assertFinancialResult(saga, "SETTLED", "CONFIRMED", 700);
+            assertThat(count("outbox_events WHERE saga_id=? AND event_type='ConfirmBalance'", saga)).isOne();
+            assertThat(count("outbox_events WHERE saga_id=? AND event_type='ReleaseBalance'", saga)).isZero();
             var settle = mapper.readTree(envelope(saga, "SettlePayment"));
             assertThat(settle.path("payload").path("barcode").asText()).isEqualTo(BARCODE);
             assertThat(settle.path("payload").path("amount").decimalValue()).isEqualByComparingTo("300");
@@ -117,7 +124,7 @@ class PaymentIT {
             assertThat(reserve.path("payload").path("accountId").asText()).isEqualTo(account.toString());
             assertThat(reserve.path("payload").path("amount").decimalValue()).isEqualByComparingTo("300");
             assertThat(mapper.readTree(submit(LINE).getResponse().getContentAsString()).path("status").asText())
-                    .isEqualTo("LIQUIDACAO_ENVIADA");
+                    .isEqualTo("CONCLUIDO");
             replay(saga, (ObjectNode) command, (ObjectNode) result);
         }
     }
@@ -129,10 +136,10 @@ class PaymentIT {
         command.put("messageId", UUID.randomUUID().toString());
         send("payment.commands", saga, command);
         await().atMost(Duration.ofSeconds(15)).untilAsserted(() ->
-                assertThat(count("processed_messages WHERE saga_id=?", saga)).isEqualTo(5));
+                assertThat(count("processed_messages WHERE saga_id=?", saga)).isEqualTo(7));
         assertThat(count("outbox_events WHERE saga_id=? AND event_type='PaymentValidated'", saga)).isEqualTo(2);
         assertThat(count("outbox_events WHERE saga_id=? AND event_type='ReserveBalance'", saga)).isOne();
-        assertThat(count("saga_instances WHERE id=? AND version=2 AND status='LIQUIDACAO_ENVIADA'", saga)).isOne();
+        assertThat(count("saga_instances WHERE id=? AND version=4 AND status='CONCLUIDO'", saga)).isOne();
     }
 
     private void send(String topic, UUID saga, ObjectNode message) throws Exception {
@@ -262,7 +269,7 @@ class PaymentIT {
     void kafkaRedeliveryAndNewCommandIdKeepOneReservation() throws Exception {
         db.update("INSERT INTO balance.accounts(id,available_balance) VALUES (?,300)", account);
         UUID saga = id(submit(LINE));
-        await().atMost(Duration.ofSeconds(35)).until(() -> payments.find(saga).currentStep() == 3);
+        await().atMost(Duration.ofSeconds(35)).until(() -> payments.find(saga).status().equals("CONCLUIDO"));
         var command = (ObjectNode) mapper.readTree(envelope(saga, "ReserveBalance"));
         send("balance.commands", saga, command);
         UUID retry = UUID.randomUUID();
@@ -280,7 +287,130 @@ class PaymentIT {
                 """, Integer.class, saga, retry.toString(), saga.toString())).isOne();
         assertThat(count("outbox_events WHERE saga_id=? AND event_type='SettlePayment'", saga)).isOne();
         assertThat(db.queryForObject("""
-                SELECT count(*) FROM balance.accounts WHERE id=? AND available_balance=0 AND reserved_balance=300
+                SELECT count(*) FROM balance.accounts WHERE id=? AND available_balance=0 AND reserved_balance=0
                 """, Integer.class, account)).isOne();
+    }
+
+    private void assertFinancialResult(UUID saga, String result, String reservation, int available) {
+        assertThat(db.queryForObject("""
+                SELECT count(*) FROM settlement.settlements WHERE saga_id=? AND status=? AND amount=300
+                """, Integer.class, saga, result)).isOne();
+        assertThat(db.queryForObject("""
+                SELECT count(*) FROM balance.reservations WHERE saga_id=? AND status=? AND amount=300
+                """, Integer.class, saga, reservation)).isOne();
+        assertThat(db.queryForObject("""
+                SELECT count(*) FROM balance.accounts WHERE id=? AND available_balance=? AND reserved_balance=0
+                """, Integer.class, account, available)).isOne();
+    }
+
+    @Test
+    void definitiveFailureCompensatesOnceAndPreservesReason() throws Exception {
+        db.update("INSERT INTO balance.accounts(id,available_balance) VALUES (?,1000)", account);
+        var response = submit("81880000003000012341234567890123456789012345");
+        assertThat(response.getResponse().getStatus()).isEqualTo(202);
+        UUID saga = id(response);
+        await().atMost(Duration.ofSeconds(35)).until(() -> payments.find(saga).status().equals("COMPENSADO"));
+        mvc.perform(get("/pagamentos/" + saga)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("COMPENSADO"))
+                .andExpect(jsonPath("$.failureReason").value("SETTLEMENT_FAILED"))
+                .andExpect(jsonPath("$.currentStep").value(5))
+                .andExpect(jsonPath("$.steps[1].status").value("SUCESSO"))
+                .andExpect(jsonPath("$.steps[2].status").value("FALHA"))
+                .andExpect(jsonPath("$.steps[3].step").value("LIBERAR"))
+                .andExpect(jsonPath("$.steps[3].status").value("SUCESSO"))
+                .andExpect(jsonPath("$.steps.length()").value(4));
+        assertThat(db.queryForList("""
+                SELECT new_status FROM payment.saga_transitions WHERE saga_id=? AND category='SAGA' ORDER BY id
+                """, String.class, saga)).containsExactly("RECEBIDO", "VALIDADO", "SALDO_RESERVADO",
+                "LIQUIDACAO_ENVIADA", "COMPENSANDO", "COMPENSADO");
+        assertThat(count("outbox_events WHERE saga_id=? AND event_type='ConfirmBalance'", saga)).isZero();
+        assertThat(count("outbox_events WHERE saga_id=? AND event_type='ReleaseBalance'", saga)).isOne();
+        assertFinancialResult(saga, "FAILED", "RELEASED", 1000);
+        replaySettlement(saga, "SettlementFailed");
+        assertThat(count("outbox_events WHERE saga_id=? AND event_type='ReleaseBalance'", saga)).isOne();
+        assertFinancialResult(saga, "FAILED", "RELEASED", 1000);
+    }
+
+    @Test
+    void repeatedSettlementAndQueryNeverDebitTwice() throws Exception {
+        db.update("INSERT INTO balance.accounts(id,available_balance) VALUES (?,1000)", account);
+        UUID saga = id(submit(LINE));
+        await().atMost(Duration.ofSeconds(35)).until(() -> payments.find(saga).status().equals("CONCLUIDO"));
+        replaySettlement(saga, "PaymentSettled");
+        var query = (ObjectNode) mapper.readTree(envelope(saga, "SettlePayment"));
+        query.put("messageId", UUID.randomUUID().toString()).put("messageType", "QuerySettlement");
+        query.putObject("payload");
+        send("settlement.commands", saga, query);
+        await().atMost(Duration.ofSeconds(15)).until(() ->
+                count("processed_messages WHERE saga_id=? AND message_type='SettlementStatusReported'", saga) == 1);
+        assertThat(db.queryForObject("""
+                SELECT count(*) FROM settlement.outbox_events WHERE saga_id=? AND event_type='SettlementStatusReported'
+                    AND payload->'payload'->>'status'='SETTLED' AND payload->>'causationId'=?
+                """, Integer.class, saga, query.get("messageId").asText())).isOne();
+        assertThat(count("outbox_events WHERE saga_id=? AND event_type='ConfirmBalance'", saga)).isOne();
+        assertFinancialResult(saga, "SETTLED", "CONFIRMED", 700);
+    }
+
+    private void replaySettlement(UUID saga, String event) throws Exception {
+        var command = (ObjectNode) mapper.readTree(envelope(saga, "SettlePayment"));
+        send("settlement.commands", saga, command);
+        command.put("messageId", UUID.randomUUID().toString());
+        send("settlement.commands", saga, command);
+        await().atMost(Duration.ofSeconds(15)).until(() ->
+                count("processed_messages WHERE saga_id=? AND message_type=?", saga, event) == 2);
+        assertThat(db.queryForObject("""
+                SELECT count(*) FROM settlement.outbox_events WHERE saga_id=? AND event_type=?
+                """, Integer.class, saga, event)).isEqualTo(2);
+        assertThat(db.queryForObject("""
+                SELECT count(DISTINCT payload->'payload') FROM settlement.outbox_events WHERE saga_id=? AND event_type=?
+                """, Integer.class, saga, event)).isOne();
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {true, false})
+    void queryResultsRequireEvidenceBeforeActingOnTheReservation(boolean success) {
+        // Transaction-scoped fixtures isolate the orchestrator from the automatic Kafka delivery.
+        tx.executeWithoutResult(transaction -> {
+            UUID saga = payments.submit(key, account, LINE).summary().sagaId();
+            processor.process(Envelope.parse(mapper, saga.toString(), envelope(saga, "ValidatePayment"), "payment.commands"));
+            processor.process(Envelope.parse(mapper, saga.toString(), envelope(saga, "PaymentValidated"), "saga.results"));
+            var reserve = Envelope.parse(mapper, saga.toString(), envelope(saga, "ReserveBalance"), "balance.commands");
+            UUID reservation = UUID.randomUUID();
+            processor.process(new Envelope(UUID.randomUUID(), saga, saga, reserve.id(), "BalanceReserved",
+                    mapper.createObjectNode().put("reservationId", reservation.toString())));
+            UUID settlement = UUID.randomUUID();
+            for (String state : new String[]{"NOT_FOUND", "PROCESSING"}) {
+                report(saga, state, settlement);
+                var pending = payments.find(saga);
+                assertThat(pending.status()).isEqualTo("LIQUIDACAO_ENVIADA");
+                assertThat(pending.steps().get(2).status()).isEqualTo("EXECUTANDO");
+                assertThat(pending.failureReason()).isEqualTo("SETTLEMENT_OUTCOME_UNKNOWN");
+                assertThat(count("outbox_events WHERE saga_id=? AND event_type IN ('ConfirmBalance','ReleaseBalance')", saga)).isZero();
+            }
+            report(saga, success ? "SETTLED" : "FAILED", settlement);
+            assertThat(payments.find(saga).status()).isEqualTo(success ? "LIQUIDADO" : "COMPENSANDO");
+            assertThat(count("outbox_events WHERE saga_id=? AND event_type='SettlePayment'", saga)).isOne();
+            var command = Envelope.parse(mapper, saga.toString(),
+                    envelope(saga, success ? "ConfirmBalance" : "ReleaseBalance"), "balance.commands");
+            assertThat(command.data().get("reservationId").asText()).isEqualTo(reservation.toString());
+            processor.process(new Envelope(UUID.randomUUID(), saga, saga, command.id(),
+                    success ? "BalanceConfirmed" : "BalanceReleased",
+                    mapper.createObjectNode().put("reservationId", UUID.randomUUID().toString())));
+            assertThat(payments.find(saga).status()).isEqualTo(success ? "LIQUIDADO" : "COMPENSANDO");
+            transaction.setRollbackOnly();
+        });
+    }
+
+    private void report(UUID saga, String state, UUID settlement) {
+        UUID trigger = UUID.randomUUID();
+        publisher.enqueue(saga, saga, trigger, "QuerySettlement", "settlement.commands", java.util.Map.of());
+        var cause = db.queryForObject("""
+                SELECT id FROM payment.outbox_events WHERE saga_id=? AND event_type='QuerySettlement'
+                AND payload->>'causationId'=?
+                """, UUID.class, saga, trigger.toString());
+        var data = mapper.createObjectNode().put("status", state)
+                .put("settlementId", state.equals("NOT_FOUND") ? null : settlement.toString())
+                .put("failureReason", state.equals("FAILED") ? "SETTLEMENT_FAILED" : null);
+        processor.process(new Envelope(UUID.randomUUID(), saga, saga, cause, "SettlementStatusReported", data));
     }
 }
