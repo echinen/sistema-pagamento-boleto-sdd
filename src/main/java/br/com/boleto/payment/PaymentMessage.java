@@ -1,0 +1,59 @@
+package br.com.boleto.payment;
+
+import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+
+import java.time.Instant;
+import java.util.UUID;
+
+record PaymentMessage(UUID id, UUID saga, UUID correlation, UUID cause, String type, JsonNode data) {
+    static PaymentMessage parse(ObjectMapper mapper, String key, String json, String topic) {
+        try {
+            var node = mapper.reader().with(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS,
+                    DeserializationFeature.FAIL_ON_TRAILING_TOKENS).readTree(json);
+            var data = node.required("payload");
+            var saga = uuid(node.required("sagaId"));
+            var type = node.required("messageType").textValue();
+            var cause = node.required("causationId");
+            Instant.parse(node.required("occurredAt").textValue());
+            require(node.size() == 8 && saga.toString().equals(key) && data.isObject()
+                    && node.path("messageVersion").isInt() && node.get("messageVersion").intValue() == 1);
+            if ("payment.commands".equals(topic)) {
+                require("ValidatePayment".equals(type) && data.size() == 3
+                        && data.path("code").asText().matches("([0-9]{44}|[0-9]{47,48})")
+                        && data.path("code").isTextual());
+                uuid(data.required("paymentId"));
+                uuid(data.required("accountId"));
+            } else {
+                require("saga.results".equals(topic));
+                switch (type) {
+                    case "PaymentValidated" -> {
+                        var amount = data.required("amount");
+                        require(data.size() == 2 && data.path("barcode").isTextual()
+                                && data.get("barcode").textValue().matches("[0-9]{44}")
+                                && amount.isNumber() && amount.decimalValue().signum() > 0
+                                && amount.decimalValue().stripTrailingZeros().scale() <= 2);
+                    }
+                    case "PaymentRejected" -> require(data.size() == 1 && data.path("reason").isTextual()
+                            && data.get("reason").textValue().matches("[A-Z][A-Z0-9_]{0,99}"));
+                    default -> throw new IllegalArgumentException();
+                }
+            }
+            return new PaymentMessage(uuid(node.required("messageId")), saga, uuid(node.required("correlationId")),
+                    cause.isNull() ? null : uuid(cause), type, data);
+        } catch (Exception invalid) {
+            throw new IllegalArgumentException("INVALID_PAYMENT_MESSAGE");
+        }
+    }
+
+    private static UUID uuid(JsonNode field) {
+        UUID id = UUID.fromString(field.textValue());
+        require(id.toString().equalsIgnoreCase(field.textValue()));
+        return id;
+    }
+
+    private static void require(boolean condition) {
+        if (!condition) throw new IllegalArgumentException();
+    }
+}

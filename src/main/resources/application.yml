@@ -1,5 +1,7 @@
 spring:
   datasource:
+    hikari:
+      connection-init-sql: "SET lock_timeout = 3000"
     url: ${DB_URL:jdbc:postgresql://localhost:5432/boleto_payment}
     username: ${DB_USER:boleto}
     password: ${DB_PASSWORD:boleto_local}
@@ -12,8 +14,15 @@ spring:
     admin:
       fail-fast: true
     producer:
+      retries: 1
       acks: all
       properties:
         "[enable.idempotence]": true
+        "[delivery.timeout.ms]": 5000
+        "[request.timeout.ms]": 4000
+        "[max.block.ms]": 5000
     consumer:
       enable-auto-commit: false
+      auto-offset-reset: earliest
+    listener:
+      ack-mode: record

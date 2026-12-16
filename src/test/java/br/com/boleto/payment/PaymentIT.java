@@ -1,0 +1,233 @@
+package br.com.boleto.payment;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.dao.OptimisticLockingFailureException;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.MvcResult;
+import org.springframework.transaction.support.TransactionTemplate;
+
+import java.time.Duration;
+import java.util.UUID;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+
+import static org.assertj.core.api.Assertions.*;
+import static org.awaitility.Awaitility.await;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
+
+@SpringBootTest
+@AutoConfigureMockMvc
+class PaymentIT {
+    private static final String LINE = "00191234546789012345767890123457916660000030000";
+    private static final String BARCODE = "00199166600000300001234567890123456789012345";
+    private static final String INVALID = "00191234556789012345767890123457916660000030000";
+    private final UUID account = UUID.randomUUID();
+    private final String key = UUID.randomUUID().toString();
+
+    @Autowired MockMvc mvc;
+    @Autowired ObjectMapper mapper;
+    @Autowired JdbcTemplate db;
+    @Autowired PaymentService payments;
+    @Autowired PaymentProcessor processor;
+    @Autowired TransactionTemplate tx;
+    @Autowired KafkaTemplate<String, String> kafka;
+
+    private MvcResult submit(String code) throws Exception {
+        return mvc.perform(post("/pagamentos").header("Idempotency-Key", key).contentType("application/json")
+                .content("{\"contaId\":\"" + account.toString().toUpperCase() + "\",\"codigo\":\"" + code + "\"}"))
+                .andReturn();
+    }
+
+    private UUID id(MvcResult result) throws Exception {
+        return UUID.fromString(mapper.readTree(result.getResponse().getContentAsString()).get("sagaId").asText());
+    }
+
+    private int count(String sql, Object... args) {
+        return db.queryForObject("SELECT count(*) FROM payment." + sql, Integer.class, args);
+    }
+
+    private String envelope(UUID saga, String type) {
+        return db.queryForObject("""
+                SELECT payload::text FROM payment.outbox_events WHERE saga_id=? AND event_type=?
+                """, String.class, saga, type);
+    }
+
+    @Test
+    void concurrentPostCreatesOnlyOneSagaAndPublishesOneReservation() throws Exception {
+        var barrier = new CyclicBarrier(2);
+        try (var pool = Executors.newFixedThreadPool(2)) {
+            var one = pool.submit(() -> { barrier.await(5, TimeUnit.SECONDS); return submit(LINE); });
+            var two = pool.submit(() -> { barrier.await(5, TimeUnit.SECONDS); return submit(" " + LINE + ".-"); });
+            var a = one.get(10, TimeUnit.SECONDS);
+            var b = two.get(10, TimeUnit.SECONDS);
+            assertThat(java.util.List.of(a.getResponse().getStatus(), b.getResponse().getStatus())).containsExactlyInAnyOrder(202, 200);
+            UUID saga = id(a);
+            assertThat(id(b)).isEqualTo(saga);
+            for (var result : new MvcResult[]{a,b}) {
+                assertThat(result.getResponse().getHeader("Location")).isEqualTo("/pagamentos/" + saga);
+            }
+            assertThat(count("payments WHERE idempotency_key=? AND normalized_code=?", key, LINE)).isOne();
+            assertThat(count("saga_instances s JOIN payment.payments p ON s.payment_id=p.id WHERE p.idempotency_key=?", key)).isOne();
+            assertThat(submit(BARCODE).getResponse().getStatus()).isEqualTo(409);
+            await().atMost(Duration.ofSeconds(35)).untilAsserted(() -> {
+                assertThat(count("outbox_events WHERE saga_id=? AND status='PUBLISHED'", saga)).isEqualTo(3);
+                mvc.perform(get("/pagamentos/" + saga)).andExpect(status().isOk())
+                        .andExpect(jsonPath("$.status").value("VALIDADO"))
+                        .andExpect(jsonPath("$.currentStep").value(2))
+                        .andExpect(jsonPath("$.valor").value(300))
+                        .andExpect(jsonPath("$.steps[0].status").value("SUCESSO"))
+                        .andExpect(jsonPath("$.steps[1].step").value("RESERVAR"))
+                        .andExpect(jsonPath("$.steps[1].status").value("EXECUTANDO"))
+                        .andExpect(jsonPath("$.recoveryRequired").value(false));
+            });
+            assertThat(count("payments WHERE idempotency_key=? AND barcode=? AND amount=300", key, BARCODE)).isOne();
+            assertThat(count("processed_messages WHERE saga_id=?", saga)).isEqualTo(2);
+            assertThat(count("saga_transitions WHERE saga_id=? AND category='SAGA'", saga)).isEqualTo(2);
+            var command = mapper.readTree(envelope(saga, "ValidatePayment"));
+            var result = mapper.readTree(envelope(saga, "PaymentValidated"));
+            var reserve = mapper.readTree(envelope(saga, "ReserveBalance"));
+            assertThat(command.path("payload").path("code").asText()).isEqualTo(LINE);
+            assertThat(command.get("causationId").isNull()).isTrue();
+            assertThat(result.get("causationId")).isEqualTo(command.get("messageId"));
+            assertThat(reserve.get("causationId")).isEqualTo(result.get("messageId"));
+            assertThat(reserve.path("correlationId").asText()).isEqualTo(saga.toString());
+            assertThat(reserve.path("payload").path("accountId").asText()).isEqualTo(account.toString());
+            assertThat(reserve.path("payload").path("amount").decimalValue()).isEqualByComparingTo("300");
+            assertThat(mapper.readTree(submit(LINE).getResponse().getContentAsString()).path("status").asText())
+                    .isEqualTo("VALIDADO");
+            replay(saga, (ObjectNode) command, (ObjectNode) result);
+        }
+    }
+
+    private void replay(UUID saga, ObjectNode command, ObjectNode result) throws Exception {
+        // Same partition: a second logical command acts as a processing barrier for the duplicate.
+        send("payment.commands", saga, command);
+        send("saga.results", saga, result);
+        command.put("messageId", UUID.randomUUID().toString());
+        send("payment.commands", saga, command);
+        await().atMost(Duration.ofSeconds(15)).untilAsserted(() ->
+                assertThat(count("processed_messages WHERE saga_id=?", saga)).isEqualTo(4));
+        assertThat(count("outbox_events WHERE saga_id=? AND event_type='PaymentValidated'", saga)).isEqualTo(2);
+        assertThat(count("outbox_events WHERE saga_id=? AND event_type='ReserveBalance'", saga)).isOne();
+        assertThat(count("saga_instances WHERE id=? AND version=1 AND status='VALIDADO'", saga)).isOne();
+    }
+
+    private void send(String topic, UUID saga, ObjectNode message) throws Exception {
+        kafka.send(topic, saga.toString(), message.toString()).get(10, TimeUnit.SECONDS);
+    }
+
+    @Test
+    void invalidDigitIsRejectedAsynchronously() throws Exception {
+        var response = submit(INVALID);
+        assertThat(response.getResponse().getStatus()).isEqualTo(202);
+        assertThat(mapper.readTree(response.getResponse().getContentAsString()).get("status").asText()).isEqualTo("RECEBIDO");
+        UUID saga = id(response);
+        await().atMost(Duration.ofSeconds(35)).until(() -> payments.find(saga).status().equals("REJEITADO"));
+        mvc.perform(get("/pagamentos/" + saga)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.failureReason").value("INVALID_CHECK_DIGIT"))
+                .andExpect(jsonPath("$.steps[0].status").value("FALHA"))
+                .andExpect(jsonPath("$.steps.length()").value(1));
+        assertThat(payments.find(saga).valor()).isNull();
+        assertThat(count("outbox_events WHERE saga_id=? AND event_type='ReserveBalance'", saga)).isZero();
+    }
+
+    @Test
+    void invalidInputNeverCreatesAnOperation() throws Exception {
+        assertThat(submit("123").getResponse().getStatus()).isEqualTo(400);
+        String json = "{\"codigo\":\"" + LINE + "\",\"contaId\":\"" + account + "\"}";
+        mvc.perform(post("/pagamentos").contentType("application/json").content(json))
+                .andExpect(status().isBadRequest());
+        mvc.perform(post("/pagamentos").header("Idempotency-Key", key).contentType("application/json")
+                .content(json.replace("}", ",\"valor\":1}"))).andExpect(status().isBadRequest());
+        assertThat(count("payments WHERE idempotency_key=?", key)).isZero();
+        mvc.perform(get("/pagamentos/bad")).andExpect(status().isBadRequest());
+        mvc.perform(get("/pagamentos/" + UUID.randomUUID())).andExpect(status().isNotFound());
+    }
+
+    @Test
+    void staleVersionRollsBackInboxAndAllEffects() {
+        tx.executeWithoutResult(transaction -> {
+            UUID saga = payments.submit(key, account, LINE).summary().sagaId();
+            var command = PaymentMessage.parse(mapper, saga.toString(), envelope(saga,"ValidatePayment"),"payment.commands");
+            processor.process(command);
+            var result = PaymentMessage.parse(mapper, saga.toString(), envelope(saga,"PaymentValidated"),"saga.results");
+            var stale = processor.load(saga);
+            db.update("UPDATE payment.saga_instances SET version=version+1 WHERE id=?", saga);
+            assertThatThrownBy(() -> processor.apply(result, stale)).isInstanceOf(OptimisticLockingFailureException.class);
+            assertThat(count("outbox_events WHERE saga_id=? AND event_type='ReserveBalance'", saga)).isZero();
+            transaction.setRollbackOnly();
+        });
+        assertThat(count("payments WHERE idempotency_key=?", key)).isZero();
+    }
+
+    @Autowired OutboxPublisher publisher;
+
+    @Test
+    void suspendsAfterThreeFailedAttemptsWithoutChangingBusinessState() {
+        tx.executeWithoutResult(transaction -> {
+            UUID saga = payments.submit(key, account, LINE).summary().sagaId();
+            String original = envelope(saga, "ValidatePayment");
+            UUID message = PaymentMessage.parse(mapper, saga.toString(), original, "payment.commands").id();
+            for (int attempt = 0; attempt < 3; attempt++) {
+                var event = new OutboxPublisher.Event(message, saga, "ValidatePayment", "payment.commands", original, attempt);
+                publisher.record(event, false);
+                assertThat(envelope(saga, "ValidatePayment")).isEqualTo(original);
+                if (attempt < 2) {
+                    assertThat(count("""
+                            outbox_events WHERE id=? AND status='PENDING'
+                            AND next_attempt_at=now()+attempts*interval '1 second'
+                            """, message)).isOne();
+                }
+            }
+            assertThat(count("outbox_events WHERE id=? AND attempts=3 AND status='SUSPENDED'", message)).isOne();
+            assertThat(payments.find(saga).recoveryRequired()).isTrue();
+            assertThat(payments.find(saga).status()).isEqualTo("RECEBIDO");
+            transaction.setRollbackOnly();
+        });
+    }
+
+    @Test
+    void lateAckCannotRegressCompletedValidation() {
+        tx.executeWithoutResult(transaction -> {
+            UUID saga = payments.submit(key, account, LINE).summary().sagaId();
+            String raw = envelope(saga, "ValidatePayment");
+            var command = PaymentMessage.parse(mapper, saga.toString(), raw, "payment.commands");
+            processor.process(command);
+            var result = PaymentMessage.parse(mapper, saga.toString(), envelope(saga, "PaymentValidated"), "saga.results");
+            processor.process(result);
+            publisher.record(new OutboxPublisher.Event(command.id(), saga, command.type(), "payment.commands", raw, 0), true);
+            assertThat(payments.find(saga).steps().getFirst().status()).isEqualTo("SUCESSO");
+            assertThat(count("saga_transitions WHERE saga_id=? AND new_status='EXECUTANDO'", saga)).isZero();
+            transaction.setRollbackOnly();
+        });
+    }
+
+    @Test
+    void failingCommandDoesNotCommitInbox() {
+        UUID saga = payments.submit(key, account, INVALID).summary().sagaId();
+        var original = PaymentMessage.parse(mapper, saga.toString(), envelope(saga, "ValidatePayment"), "payment.commands");
+        var changed = ((ObjectNode) original.data()).deepCopy().put("code", LINE);
+        var mismatch = new PaymentMessage(UUID.randomUUID(), saga, saga, null, "ValidatePayment", changed);
+        assertThatThrownBy(() -> processor.process(mismatch)).hasMessage("COMMAND_MISMATCH");
+        assertThat(count("processed_messages WHERE message_id=?", mismatch.id())).isZero();
+        await().atMost(Duration.ofSeconds(35)).until(() -> payments.find(saga).status().equals("REJEITADO"));
+    }
+
+    @Test
+    void sameKeyDifferentAccountConflicts() {
+        UUID saga = payments.submit(key, account, INVALID).summary().sagaId();
+        assertThatThrownBy(() -> payments.submit(key, UUID.randomUUID(), INVALID))
+                .isInstanceOf(PaymentService.Conflict.class);
+        await().atMost(Duration.ofSeconds(35)).until(() -> payments.find(saga).status().equals("REJEITADO"));
+        assertThat(payments.submit(key, account, INVALID).summary().status()).isEqualTo("REJEITADO");
+    }
+}

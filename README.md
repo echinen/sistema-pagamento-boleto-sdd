@@ -17,7 +17,7 @@ Nos fluxos do desenho, leia `payment.command` como `payment.commands`, conforme 
 
 ## Executar localmente
 
-Use JDK 21, Docker Compose v2 e acesso à internet na primeira execução. O Maven Wrapper 3.3.4 baixa o Maven 3.9.11. Execute na raiz do repositório, com as portas 5432, 9092 e 8080 livres.
+Use JDK 21, Docker Compose v2 e acesso à internet na primeira execução. O Maven Wrapper 3.3.4 baixa o Maven 3.9.11. Execute na raiz do repositório, com as portas 5432, 9092, 8080 e 8081 livres.
 
 ```sh
 ./mvnw -v
@@ -42,7 +42,7 @@ docker compose exec postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -
 docker compose exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --describe
 ```
 
-A V1 deve aparecer uma vez com sucesso. Confira os schemas `payment`, `balance` e `settlement`. Os tópicos `payment.commands`, `balance.commands`, `settlement.commands` e `saga.results` devem ter três partições e uma réplica cada. O broker único não tolera a perda do nó. Encerre a aplicação com Ctrl+C e use `docker compose stop` para preservar os volumes.
+As migrations V1 e V2 devem aparecer uma vez cada com sucesso. Confira os schemas `payment`, `balance` e `settlement`. Os tópicos `payment.commands`, `balance.commands`, `settlement.commands` e `saga.results` devem ter três partições e uma réplica cada. O broker único não tolera a perda do nó. Encerre a aplicação com Ctrl+C e use `docker compose stop` para preservar os volumes.
 
 ## Evidências do incremento 001
 
@@ -73,3 +73,59 @@ A resposta 200 contém o código de barras de 44 dígitos, Empresa Simulada, R$ 
 Boleto.normalize mantém os DVs da representação original. Boleto.validate verifica os campos ou blocos, recompõe o código, confere o DV geral e devolve dados imutáveis. O vencimento bancário assume o ciclo de 22/02/2025. Referências e valores bancários abertos simulam R$ 100,00. A consulta não confirma registro ou possibilidade de pagamento real.
 
 Em 16/12/2026, `mvn test` passou com 16 testes. `mvn clean verify` passou com os mesmos 16 e mais 17 de integração. O incremento acrescentou 15 testes de domínio e 15 de MVC, cobrindo os nove vetores da RFC. O JAR também respondeu 200, 400 e 422 em chamadas HTTP locais.
+
+## 003 — Solicitação e acompanhamento do pagamento
+
+[Especificação](docs/specs/003-payment/spec.md) · [Plano](docs/specs/003-payment/plan.md)
+
+Use o Compose local e apenas uma instância da aplicação. Com o servidor iniciado, envie dados sintéticos. Guarde a chave para repetir a operação.
+
+```sh
+KEY=$(uuidgen)
+curl -i http://localhost:8080/pagamentos \
+  -H 'Content-Type: application/json' -H "Idempotency-Key: $KEY" \
+  -d '{"contaId":"12b2d3e4-1234-4567-8901-123456789012","codigo":"00191234546789012345767890123457916660000030000"}'
+```
+
+A primeira resposta é 202 com status RECEBIDO. Copie o sagaId ou use o caminho de Location.
+
+```sh
+curl -i "http://localhost:8080/pagamentos/SEU_SAGA_ID"
+```
+
+- Repita o curl de criação mantendo KEY para receber 200 com o mesmo sagaId. Espaços, pontos e hífens são equivalentes. Trocar pela representação de 44 dígitos com a mesma chave gera 409. Uma chave nova cria uma operação distinta.
+- Com uma chave nova, use `00191234556789012345767890123457916660000030000`. O formato válido permite 202. O DV incorreto provoca REJEITADO com INVALID_CHECK_DIGIT no GET. Formato inválido, valor informado pelo cliente ou falta de chave retornam 400.
+- Para um boleto válido, o GET converge para VALIDADO, valor 300, VALIDAR com SUCESSO e RESERVAR com EXECUTANDO após ACK. O status indica espera pelo Balance. Nenhum saldo foi reservado. Não há conclusão ou liquidação neste incremento.
+
+### Persistência e entrega
+
+A V2 cria seis tabelas em payment. O PostgreSQL arbitra a chave global com UNIQUE e ON CONFLICT. O hash preserva os DVs e a representação original. O GET lê um único snapshot. A transição exige versão, estado e step esperados. Um conflito desfaz a transação inteira, incluindo a Inbox, antes da reavaliação.
+
+O publisher local verifica pendências a cada 200 ms (payment.poll-ms), envia o envelope v1 com chave sagaId e aguarda o ACK fora da transação SQL. Reenvios mantêm messageId. A validação usa payment-command-consumer e o orquestrador usa saga-result-consumer. O consumidor confirma cada registro após commit. Duplicatas são esperadas. Os resultados de validação são conferidos contra o evento durável do próprio Payment.
+
+Cada ciclo de publicação tem até três tentativas com espera de 1 e 2 segundos. SUSPENDED preserva o evento e sinaliza recuperação no step ainda aberto. O consumidor interrompe o container afetado diante de mensagem inválida ou esgotamento das tentativas técnicas. Não há DLQ automática. O scheduler de recuperação de comandos lógicos e a reconciliação pertencem ao incremento 006.
+
+### Verificação local
+
+Execute `mvn clean verify` com o Compose saudável e sem outra instância da aplicação. Os testes usam identificadores novos, escrevem dados sintéticos no banco e publicam nos tópicos reais. Use ambiente dedicado. Preserve banco e Kafka juntos para manter a correspondência entre eventos e operações.
+
+Em 16/12/2026 passaram 26 testes unitários e 25 de integração. PaymentIT cobre concorrência, 409, validação assíncrona, redelivery, rollback de Inbox, versão obsoleta, ACK tardio e registro de falhas do publisher. A suspensão foi testada exercitando diretamente a gravação das tentativas, sem derrubar o broker. Em verificação HTTP separada, após reiniciar o JAR, o GET conservou o resultado e o POST repetido retornou 200 com o mesmo identificador.
+
+Para inspecionar a operação sem expor os dados do boleto, execute estas consultas no banco local substituindo o UUID.
+
+```sql
+SELECT id, category, step_number, previous_status, new_status, event_type, reason
+FROM payment.saga_transitions WHERE saga_id = '<UUID>' ORDER BY id;
+
+SELECT event_type, topic, status, attempts, last_error
+FROM payment.outbox_events WHERE saga_id = '<UUID>' ORDER BY created_at;
+```
+
+## Monitorar o Kafka
+
+O Compose inicia o Kafbat Kafka UI em [localhost:8081](http://localhost:8081). O painel é local, sem login e em modo somente leitura. Aguarde o cluster `boleto-local` ficar ONLINE. Para iniciar o painel e seu broker, use `docker compose up -d kafka-ui`. Para parar apenas o painel, use `docker compose stop kafka-ui`.
+
+- Em **Topics**, selecione um tópico e abra **Messages**. A chave da mensagem é o sagaId. Acompanhe a validação em `payment.commands`, o resultado em `saga.results` e o pedido de reserva em `balance.commands`.
+- Em **Consumer Groups**, consulte membros e lag de `payment-command-consumer` e `saga-result-consumer`. Lag zero indica que o grupo alcançou os offsets disponíveis. A conclusão do pagamento deve ser consultada pelo GET.
+
+O painel usa o endereço interno `kafka:29092`. A aplicação no Mac continua usando `localhost:9092`. A interface permite visualizar os payloads, portanto use somente dados fictícios.
