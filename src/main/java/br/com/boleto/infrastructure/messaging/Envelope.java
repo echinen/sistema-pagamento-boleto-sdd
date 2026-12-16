@@ -1,4 +1,4 @@
-package br.com.boleto.payment;
+package br.com.boleto.infrastructure.messaging;
 
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -7,8 +7,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import java.time.Instant;
 import java.util.UUID;
 
-record PaymentMessage(UUID id, UUID saga, UUID correlation, UUID cause, String type, JsonNode data) {
-    static PaymentMessage parse(ObjectMapper mapper, String key, String json, String topic) {
+public record Envelope(UUID id, UUID saga, UUID correlation, UUID cause, String type, JsonNode data) {
+    public static Envelope parse(ObjectMapper mapper, String key, String json, String topic) {
         try {
             var node = mapper.reader().with(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS,
                     DeserializationFeature.FAIL_ON_TRAILING_TOKENS).readTree(json);
@@ -25,6 +25,20 @@ record PaymentMessage(UUID id, UUID saga, UUID correlation, UUID cause, String t
                         && data.path("code").isTextual());
                 uuid(data.required("paymentId"));
                 uuid(data.required("accountId"));
+            } else if ("balance.commands".equals(topic)) {
+                switch (type) {
+                    case "ReserveBalance" -> {
+                        uuid(data.required("accountId"));
+                        var amount = data.required("amount");
+                        require(data.size() == 2 && amount.isNumber() && amount.decimalValue().signum() > 0
+                                && amount.decimalValue().stripTrailingZeros().scale() <= 2);
+                    }
+                    case "ConfirmBalance", "ReleaseBalance" -> {
+                        require(data.size() == 1);
+                        uuid(data.required("reservationId"));
+                    }
+                    default -> throw new IllegalArgumentException();
+                }
             } else {
                 require("saga.results".equals(topic));
                 switch (type) {
@@ -35,15 +49,19 @@ record PaymentMessage(UUID id, UUID saga, UUID correlation, UUID cause, String t
                                 && amount.isNumber() && amount.decimalValue().signum() > 0
                                 && amount.decimalValue().stripTrailingZeros().scale() <= 2);
                     }
-                    case "PaymentRejected" -> require(data.size() == 1 && data.path("reason").isTextual()
+                    case "BalanceReserved", "BalanceConfirmed", "BalanceReleased" -> {
+                        require(data.size() == 1);
+                        uuid(data.required("reservationId"));
+                    }
+                    case "PaymentRejected", "BalanceRejected" -> require(data.size() == 1 && data.path("reason").isTextual()
                             && data.get("reason").textValue().matches("[A-Z][A-Z0-9_]{0,99}"));
                     default -> throw new IllegalArgumentException();
                 }
             }
-            return new PaymentMessage(uuid(node.required("messageId")), saga, uuid(node.required("correlationId")),
+            return new Envelope(uuid(node.required("messageId")), saga, uuid(node.required("correlationId")),
                     cause.isNull() ? null : uuid(cause), type, data);
         } catch (Exception invalid) {
-            throw new IllegalArgumentException("INVALID_PAYMENT_MESSAGE");
+            throw new IllegalArgumentException("INVALID_MESSAGE");
         }
     }
 

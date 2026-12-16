@@ -1,5 +1,7 @@
 package br.com.boleto.payment;
 
+import br.com.boleto.infrastructure.messaging.Envelope;
+
 import br.com.boleto.boleto.Boleto;
 import br.com.boleto.boleto.InvalidBoleto;
 import org.slf4j.Logger;
@@ -17,14 +19,16 @@ class PaymentProcessor {
     private static final Logger log = LoggerFactory.getLogger(PaymentProcessor.class);
     private final JdbcTemplate db;
     private final SagaStore store;
+    private final OutboxPublisher outbox;
 
-    PaymentProcessor(JdbcTemplate db, SagaStore store) {
+    PaymentProcessor(JdbcTemplate db, SagaStore store, OutboxPublisher outbox) {
         this.db = db;
         this.store = store;
+        this.outbox = outbox;
     }
 
     @Transactional
-    public void process(PaymentMessage message) {
+    public void process(Envelope message) {
         int inserted = db.update("""
                 INSERT INTO payment.processed_messages(message_id,saga_id,message_type)
                 VALUES (?,?,?) ON CONFLICT (message_id) DO NOTHING
@@ -35,6 +39,8 @@ class PaymentProcessor {
         var saga = load(message.saga());
         if ("ValidatePayment".equals(message.type())) {
             validate(message, saga);
+        } else if (message.type().startsWith("Balance")) {
+            applyBalance(message, saga);
         } else if (saga.awaitingValidation()) {
             apply(message, saga);
         }
@@ -50,7 +56,7 @@ class PaymentProcessor {
                 rs.getString(3), rs.getString(4), rs.getInt(5), rs.getString(6), rs.getLong(7)), id);
     }
 
-    private void validate(PaymentMessage m, Saga saga) {
+    private void validate(Envelope m, Saga saga) {
         if (!saga.payment().equals(UUID.fromString(m.data().get("paymentId").asText()))
                 || !saga.account().equals(UUID.fromString(m.data().get("accountId").asText()))
                 || !saga.code().equals(m.data().get("code").asText())) {
@@ -58,15 +64,15 @@ class PaymentProcessor {
         }
         try {
             var details = Boleto.validate(saga.code());
-            store.enqueue(m.saga(), m.correlation(), m.id(), "PaymentValidated", "saga.results",
+            outbox.enqueue(m.saga(), m.correlation(), m.id(), "PaymentValidated", "saga.results",
                     Map.of("barcode", details.barcode(), "amount", details.amount()));
         } catch (InvalidBoleto invalid) {
-            store.enqueue(m.saga(), m.correlation(), m.id(), "PaymentRejected", "saga.results",
+            outbox.enqueue(m.saga(), m.correlation(), m.id(), "PaymentRejected", "saga.results",
                     Map.of("reason", invalid.reason().name()));
         }
     }
 
-    void apply(PaymentMessage m, Saga saga) {
+    void apply(Envelope m, Saga saga) {
         String target = saga.transition(m.type());
         if (target.equals(saga.status())) return;
         // Payment owns both ends of validation. Only accept the durable result of this Saga.
@@ -85,22 +91,76 @@ class PaymentProcessor {
                     version=version+1,updated_at=clock_timestamp()
                 WHERE id=? AND version=? AND status='RECEBIDO' AND current_step=1
                 """, target, valid ? 2 : 1, reason, m.saga(), saga.version()));
-        String outcome = valid ? "SUCESSO" : "FALHA";
-        checkVersion(db.update("""
-                UPDATE payment.saga_steps SET status=?,failure_reason=?,finished_at=clock_timestamp(),
-                    started_at=coalesce(started_at,clock_timestamp()),deadline_at=NULL,recovery_required=false
-                WHERE saga_id=? AND step_number=1 AND status=?
-                """, outcome, reason, m.saga(), saga.stepStatus()));
-        store.history(m.saga(), "STEP", 1, saga.stepStatus(), outcome, m.type(), reason);
+        finishStep(m, saga, valid, reason);
         store.history(m.saga(), "SAGA", 1, saga.status(), target, m.type(), reason);
         if (valid) {
             var amount = m.data().get("amount").decimalValue();
             db.update("UPDATE payment.payments SET barcode=?,amount=? WHERE id=?",
                     m.data().get("barcode").asText(), amount, saga.payment());
             store.step(m.saga(), 2, "RESERVAR", m.type());
-            store.enqueue(m.saga(), m.correlation(), m.id(), "ReserveBalance", "balance.commands",
+            outbox.enqueue(m.saga(), m.correlation(), m.id(), "ReserveBalance", "balance.commands",
                     Map.of("accountId", saga.account(), "amount", amount));
         }
+    }
+
+    private void finishStep(Envelope m, Saga saga, boolean valid, String reason) {
+        String outcome = valid ? "SUCESSO" : "FALHA";
+        checkVersion(db.update("""
+                UPDATE payment.saga_steps SET status=?,failure_reason=?,finished_at=clock_timestamp(),
+                    started_at=coalesce(started_at,clock_timestamp()),deadline_at=NULL,recovery_required=false
+                WHERE saga_id=? AND step_number=? AND status=?
+                """, outcome, reason, m.saga(), saga.step(), saga.stepStatus()));
+        store.history(m.saga(), "STEP", saga.step(), saga.stepStatus(), outcome, m.type(), reason);
+    }
+
+    private void applyBalance(Envelope m, Saga saga) {
+        String target = saga.balanceTarget(m.type());
+        if (target.equals(saga.status())) return;
+        String command = switch (saga.step()) {
+            case 2 -> "ReserveBalance";
+            case 4 -> "ConfirmBalance";
+            case 5 -> "ReleaseBalance";
+            default -> throw new IllegalStateException("UNEXPECTED_STEP");
+        };
+        boolean rejected = m.type().equals("BalanceRejected");
+        boolean reserved = m.type().equals("BalanceReserved");
+        UUID reservation = rejected ? null : UUID.fromString(m.data().get("reservationId").asText());
+        // Only Payment's own command can authorize a transition. No Balance repository access.
+        boolean expected = Boolean.TRUE.equals(db.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM payment.outbox_events o
+                  JOIN payment.saga_instances s ON s.id=o.saga_id
+                  WHERE o.id=? AND o.saga_id=? AND o.event_type=? AND o.payload->>'correlationId'=?
+                  AND (s.current_step=2 OR (s.reservation_id=? AND o.payload->'payload'->>'reservationId'=?))
+                  AND (s.current_step<>4 OR s.settlement_id IS NOT NULL))
+                """, Boolean.class, m.cause(), m.saga(), command, m.correlation().toString(),
+                reservation, String.valueOf(reservation)));
+        if (!expected) {
+            log.warn("sagaId={} messageId={} reasonCode=UNEXPECTED_BALANCE_RESULT", m.saga(), m.id());
+            return;
+        }
+        String reason = rejected ? m.data().get("reason").asText() : null;
+        checkVersion(db.update("""
+                UPDATE payment.saga_instances SET status=?,current_step=?,version=version+1,
+                  reservation_id=coalesce(reservation_id,?),updated_at=clock_timestamp(),
+                  failure_reason=CASE WHEN ?='COMPENSADO' THEN failure_reason ELSE ? END
+                WHERE id=? AND version=? AND status=? AND current_step=?
+                """, target, reserved ? 3 : saga.step(), reservation, target, reason,
+                m.saga(), saga.version(), saga.status(), saga.step()));
+        finishStep(m, saga, !rejected, reason);
+        store.history(m.saga(), "SAGA", saga.step(), saga.status(), reserved ? "SALDO_RESERVADO" : target,
+                m.type(), reason);
+        if (reserved) startSettlement(m, saga);
+    }
+
+    private void startSettlement(Envelope m, Saga saga) {
+        store.history(m.saga(), "SAGA", 3, "SALDO_RESERVADO", "LIQUIDACAO_ENVIADA", "SettlePayment", null);
+        db.update("""
+                INSERT INTO payment.saga_steps(id,saga_id,step_number,step_name,status,started_at,deadline_at)
+                VALUES (?, ?, 3, 'LIQUIDAR', 'EXECUTANDO', now(), now()+interval '10 seconds')
+                """, UUID.randomUUID(), m.saga());
+        store.history(m.saga(), "STEP", 3, null, "EXECUTANDO", "SettlePayment", null);
+        var data = db.queryForMap("SELECT barcode,amount FROM payment.payments WHERE id=?", saga.payment());
+        outbox.enqueue(m.saga(), m.correlation(), m.id(), "SettlePayment", "settlement.commands", data);
     }
 
     private void checkVersion(int rows) {

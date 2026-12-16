@@ -1,5 +1,7 @@
 package br.com.boleto.payment;
 
+import br.com.boleto.infrastructure.messaging.Envelope;
+
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -35,8 +37,8 @@ class SagaTest {
 
     @Test
     void rejectsInvalidEnvelopeWithoutExposingInput() {
-        assertThatThrownBy(() -> PaymentMessage.parse(new ObjectMapper(), UUID.randomUUID().toString(),
-                "{\"secret\":1}", "payment.commands")).hasMessage("INVALID_PAYMENT_MESSAGE").hasNoCause();
+        assertThatThrownBy(() -> Envelope.parse(new ObjectMapper(), UUID.randomUUID().toString(),
+                "{\"secret\":1}", "payment.commands")).hasMessage("INVALID_MESSAGE").hasNoCause();
     }
 
     @Test
@@ -44,5 +46,16 @@ class SagaTest {
         var account = UUID.fromString("12B2D3E4-1234-4567-8901-123456789012");
         assertThat(PaymentService.hash(account, "00191234546789012345767890123457916660000030000"))
                 .isEqualTo("ad74787b7fd233d4d0286a5a9f1c61f90fb9742406d72386bfa527dfdf993827");
+    }
+
+    @Test
+    void balanceDoesNotProveSettlement() {
+        var ready = new Saga(null, null, null, "VALIDADO", 2, "PENDENTE", 1);
+        assertThat(ready.balanceTarget("BalanceReserved")).isEqualTo("LIQUIDACAO_ENVIADA");
+        assertThat(ready.balanceTarget("BalanceRejected")).isEqualTo("REJEITADO");
+        var waiting = new Saga(null, null, null, "LIQUIDACAO_ENVIADA", 3, "EXECUTANDO", 2);
+        for (String event : new String[]{"BalanceConfirmed","BalanceReleased","BalanceReserved","BalanceRejected"}) {
+            assertThat(waiting.balanceTarget(event)).isEqualTo("LIQUIDACAO_ENVIADA");
+        }
     }
 }

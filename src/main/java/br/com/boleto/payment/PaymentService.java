@@ -27,10 +27,12 @@ public class PaymentService {
 
     private final JdbcTemplate db;
     private final SagaStore store;
+    private final OutboxPublisher outbox;
 
-    PaymentService(JdbcTemplate db, SagaStore store) {
+    PaymentService(JdbcTemplate db, SagaStore store, OutboxPublisher outbox) {
         this.db = db;
         this.store = store;
+        this.outbox = outbox;
     }
 
     @Transactional(isolation = Isolation.READ_COMMITTED)
@@ -60,7 +62,7 @@ public class PaymentService {
                 """, (rs, i) -> rs.getTimestamp(1).toInstant(), saga, payment);
         store.history(saga, "SAGA", 1, null, "RECEBIDO", "PaymentRequested", null);
         store.step(saga, 1, "VALIDAR", "PaymentRequested");
-        store.enqueue(saga, saga, null, "ValidatePayment", "payment.commands",
+        outbox.enqueue(saga, saga, null, "ValidatePayment", "payment.commands",
                 Map.of("paymentId", payment, "accountId", account, "code", code));
         return new Submission(true, new Summary(saga, "RECEBIDO", created));
     }

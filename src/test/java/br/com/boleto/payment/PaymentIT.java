@@ -1,5 +1,7 @@
 package br.com.boleto.payment;
 
+import br.com.boleto.infrastructure.messaging.Envelope;
+
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.junit.jupiter.api.Test;
@@ -24,6 +26,7 @@ import static org.awaitility.Awaitility.await;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
+@org.springframework.test.annotation.DirtiesContext
 @SpringBootTest
 @AutoConfigureMockMvc
 class PaymentIT {
@@ -63,6 +66,7 @@ class PaymentIT {
 
     @Test
     void concurrentPostCreatesOnlyOneSagaAndPublishesOneReservation() throws Exception {
+        db.update("INSERT INTO balance.accounts(id,available_balance) VALUES (?,1000)", account);
         var barrier = new CyclicBarrier(2);
         try (var pool = Executors.newFixedThreadPool(2)) {
             var one = pool.submit(() -> { barrier.await(5, TimeUnit.SECONDS); return submit(LINE); });
@@ -79,19 +83,29 @@ class PaymentIT {
             assertThat(count("saga_instances s JOIN payment.payments p ON s.payment_id=p.id WHERE p.idempotency_key=?", key)).isOne();
             assertThat(submit(BARCODE).getResponse().getStatus()).isEqualTo(409);
             await().atMost(Duration.ofSeconds(35)).untilAsserted(() -> {
-                assertThat(count("outbox_events WHERE saga_id=? AND status='PUBLISHED'", saga)).isEqualTo(3);
+                assertThat(count("outbox_events WHERE saga_id=? AND status='PUBLISHED'", saga)).isEqualTo(4);
                 mvc.perform(get("/pagamentos/" + saga)).andExpect(status().isOk())
-                        .andExpect(jsonPath("$.status").value("VALIDADO"))
-                        .andExpect(jsonPath("$.currentStep").value(2))
+                        .andExpect(jsonPath("$.status").value("LIQUIDACAO_ENVIADA"))
+                        .andExpect(jsonPath("$.currentStep").value(3))
                         .andExpect(jsonPath("$.valor").value(300))
                         .andExpect(jsonPath("$.steps[0].status").value("SUCESSO"))
                         .andExpect(jsonPath("$.steps[1].step").value("RESERVAR"))
-                        .andExpect(jsonPath("$.steps[1].status").value("EXECUTANDO"))
+                        .andExpect(jsonPath("$.steps[1].status").value("SUCESSO"))
+                        .andExpect(jsonPath("$.steps[2].step").value("LIQUIDAR"))
+                        .andExpect(jsonPath("$.steps[2].status").value("EXECUTANDO"))
                         .andExpect(jsonPath("$.recoveryRequired").value(false));
             });
             assertThat(count("payments WHERE idempotency_key=? AND barcode=? AND amount=300", key, BARCODE)).isOne();
-            assertThat(count("processed_messages WHERE saga_id=?", saga)).isEqualTo(2);
-            assertThat(count("saga_transitions WHERE saga_id=? AND category='SAGA'", saga)).isEqualTo(2);
+            assertThat(count("processed_messages WHERE saga_id=?", saga)).isEqualTo(3);
+            assertThat(count("saga_transitions WHERE saga_id=? AND category='SAGA'", saga)).isEqualTo(4);
+            assertThat(db.queryForList("""
+                    SELECT new_status FROM payment.saga_transitions
+                    WHERE saga_id=? AND category='SAGA' ORDER BY id
+                    """, String.class, saga)).containsExactly("RECEBIDO", "VALIDADO", "SALDO_RESERVADO", "LIQUIDACAO_ENVIADA");
+            assertThat(count("saga_instances WHERE id=? AND reservation_id IS NOT NULL AND settlement_id IS NULL", saga)).isOne();
+            var settle = mapper.readTree(envelope(saga, "SettlePayment"));
+            assertThat(settle.path("payload").path("barcode").asText()).isEqualTo(BARCODE);
+            assertThat(settle.path("payload").path("amount").decimalValue()).isEqualByComparingTo("300");
             var command = mapper.readTree(envelope(saga, "ValidatePayment"));
             var result = mapper.readTree(envelope(saga, "PaymentValidated"));
             var reserve = mapper.readTree(envelope(saga, "ReserveBalance"));
@@ -103,7 +117,7 @@ class PaymentIT {
             assertThat(reserve.path("payload").path("accountId").asText()).isEqualTo(account.toString());
             assertThat(reserve.path("payload").path("amount").decimalValue()).isEqualByComparingTo("300");
             assertThat(mapper.readTree(submit(LINE).getResponse().getContentAsString()).path("status").asText())
-                    .isEqualTo("VALIDADO");
+                    .isEqualTo("LIQUIDACAO_ENVIADA");
             replay(saga, (ObjectNode) command, (ObjectNode) result);
         }
     }
@@ -115,10 +129,10 @@ class PaymentIT {
         command.put("messageId", UUID.randomUUID().toString());
         send("payment.commands", saga, command);
         await().atMost(Duration.ofSeconds(15)).untilAsserted(() ->
-                assertThat(count("processed_messages WHERE saga_id=?", saga)).isEqualTo(4));
+                assertThat(count("processed_messages WHERE saga_id=?", saga)).isEqualTo(5));
         assertThat(count("outbox_events WHERE saga_id=? AND event_type='PaymentValidated'", saga)).isEqualTo(2);
         assertThat(count("outbox_events WHERE saga_id=? AND event_type='ReserveBalance'", saga)).isOne();
-        assertThat(count("saga_instances WHERE id=? AND version=1 AND status='VALIDADO'", saga)).isOne();
+        assertThat(count("saga_instances WHERE id=? AND version=2 AND status='LIQUIDACAO_ENVIADA'", saga)).isOne();
     }
 
     private void send(String topic, UUID saga, ObjectNode message) throws Exception {
@@ -157,9 +171,9 @@ class PaymentIT {
     void staleVersionRollsBackInboxAndAllEffects() {
         tx.executeWithoutResult(transaction -> {
             UUID saga = payments.submit(key, account, LINE).summary().sagaId();
-            var command = PaymentMessage.parse(mapper, saga.toString(), envelope(saga,"ValidatePayment"),"payment.commands");
+            var command = Envelope.parse(mapper, saga.toString(), envelope(saga,"ValidatePayment"),"payment.commands");
             processor.process(command);
-            var result = PaymentMessage.parse(mapper, saga.toString(), envelope(saga,"PaymentValidated"),"saga.results");
+            var result = Envelope.parse(mapper, saga.toString(), envelope(saga,"PaymentValidated"),"saga.results");
             var stale = processor.load(saga);
             db.update("UPDATE payment.saga_instances SET version=version+1 WHERE id=?", saga);
             assertThatThrownBy(() -> processor.apply(result, stale)).isInstanceOf(OptimisticLockingFailureException.class);
@@ -176,7 +190,7 @@ class PaymentIT {
         tx.executeWithoutResult(transaction -> {
             UUID saga = payments.submit(key, account, LINE).summary().sagaId();
             String original = envelope(saga, "ValidatePayment");
-            UUID message = PaymentMessage.parse(mapper, saga.toString(), original, "payment.commands").id();
+            UUID message = Envelope.parse(mapper, saga.toString(), original, "payment.commands").id();
             for (int attempt = 0; attempt < 3; attempt++) {
                 var event = new OutboxPublisher.Event(message, saga, "ValidatePayment", "payment.commands", original, attempt);
                 publisher.record(event, false);
@@ -200,9 +214,9 @@ class PaymentIT {
         tx.executeWithoutResult(transaction -> {
             UUID saga = payments.submit(key, account, LINE).summary().sagaId();
             String raw = envelope(saga, "ValidatePayment");
-            var command = PaymentMessage.parse(mapper, saga.toString(), raw, "payment.commands");
+            var command = Envelope.parse(mapper, saga.toString(), raw, "payment.commands");
             processor.process(command);
-            var result = PaymentMessage.parse(mapper, saga.toString(), envelope(saga, "PaymentValidated"), "saga.results");
+            var result = Envelope.parse(mapper, saga.toString(), envelope(saga, "PaymentValidated"), "saga.results");
             processor.process(result);
             publisher.record(new OutboxPublisher.Event(command.id(), saga, command.type(), "payment.commands", raw, 0), true);
             assertThat(payments.find(saga).steps().getFirst().status()).isEqualTo("SUCESSO");
@@ -214,9 +228,9 @@ class PaymentIT {
     @Test
     void failingCommandDoesNotCommitInbox() {
         UUID saga = payments.submit(key, account, INVALID).summary().sagaId();
-        var original = PaymentMessage.parse(mapper, saga.toString(), envelope(saga, "ValidatePayment"), "payment.commands");
+        var original = Envelope.parse(mapper, saga.toString(), envelope(saga, "ValidatePayment"), "payment.commands");
         var changed = ((ObjectNode) original.data()).deepCopy().put("code", LINE);
-        var mismatch = new PaymentMessage(UUID.randomUUID(), saga, saga, null, "ValidatePayment", changed);
+        var mismatch = new Envelope(UUID.randomUUID(), saga, saga, null, "ValidatePayment", changed);
         assertThatThrownBy(() -> processor.process(mismatch)).hasMessage("COMMAND_MISMATCH");
         assertThat(count("processed_messages WHERE message_id=?", mismatch.id())).isZero();
         await().atMost(Duration.ofSeconds(35)).until(() -> payments.find(saga).status().equals("REJEITADO"));
@@ -229,5 +243,44 @@ class PaymentIT {
                 .isInstanceOf(PaymentService.Conflict.class);
         await().atMost(Duration.ofSeconds(35)).until(() -> payments.find(saga).status().equals("REJEITADO"));
         assertThat(payments.submit(key, account, INVALID).summary().status()).isEqualTo("REJEITADO");
+    }
+
+    @Test
+    void insufficientFundsRejectsAtStepTwoWithoutSettlement() throws Exception {
+        db.update("INSERT INTO balance.accounts(id,available_balance) VALUES (?,299.99)", account);
+        UUID saga = id(submit(LINE));
+        await().atMost(Duration.ofSeconds(35)).until(() -> payments.find(saga).status().equals("REJEITADO"));
+        mvc.perform(get("/pagamentos/" + saga)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.currentStep").value(2))
+                .andExpect(jsonPath("$.failureReason").value("INSUFFICIENT_BALANCE"))
+                .andExpect(jsonPath("$.steps[1].status").value("FALHA"));
+        assertThat(count("outbox_events WHERE saga_id=? AND event_type='SettlePayment'", saga)).isZero();
+        assertThat(db.queryForObject("SELECT count(*) FROM balance.reservations WHERE saga_id=?", Integer.class, saga)).isZero();
+    }
+
+    @Test
+    void kafkaRedeliveryAndNewCommandIdKeepOneReservation() throws Exception {
+        db.update("INSERT INTO balance.accounts(id,available_balance) VALUES (?,300)", account);
+        UUID saga = id(submit(LINE));
+        await().atMost(Duration.ofSeconds(35)).until(() -> payments.find(saga).currentStep() == 3);
+        var command = (ObjectNode) mapper.readTree(envelope(saga, "ReserveBalance"));
+        send("balance.commands", saga, command);
+        UUID retry = UUID.randomUUID();
+        command.put("messageId", retry.toString());
+        send("balance.commands", saga, command);
+        await().atMost(Duration.ofSeconds(15)).untilAsserted(() ->
+                assertThat(count("processed_messages WHERE saga_id=? AND message_type='BalanceReserved'", saga)).isEqualTo(2));
+        assertThat(db.queryForObject("""
+                SELECT count(*) FROM balance.outbox_events WHERE saga_id=? AND event_type='BalanceReserved'
+                """, Integer.class, saga)).isEqualTo(2);
+        assertThat(db.queryForObject("""
+                SELECT count(*) FROM balance.outbox_events o JOIN balance.reservations r USING (saga_id)
+                WHERE o.saga_id=? AND payload->>'causationId'=? AND payload->>'correlationId'=?
+                    AND payload->'payload'->>'reservationId'=r.id::text
+                """, Integer.class, saga, retry.toString(), saga.toString())).isOne();
+        assertThat(count("outbox_events WHERE saga_id=? AND event_type='SettlePayment'", saga)).isOne();
+        assertThat(db.queryForObject("""
+                SELECT count(*) FROM balance.accounts WHERE id=? AND available_balance=0 AND reserved_balance=300
+                """, Integer.class, account)).isOne();
     }
 }

@@ -42,7 +42,7 @@ docker compose exec postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -
 docker compose exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --describe
 ```
 
-As migrations V1 e V2 devem aparecer uma vez cada com sucesso. Confira os schemas `payment`, `balance` e `settlement`. Os tópicos `payment.commands`, `balance.commands`, `settlement.commands` e `saga.results` devem ter três partições e uma réplica cada. O broker único não tolera a perda do nó. Encerre a aplicação com Ctrl+C e use `docker compose stop` para preservar os volumes.
+As migrations V1, V2 e V3 devem aparecer uma vez cada com sucesso. Confira os schemas `payment`, `balance` e `settlement`. Os tópicos `payment.commands`, `balance.commands`, `settlement.commands` e `saga.results` devem ter três partições e uma réplica cada. O broker único não tolera a perda do nó. Encerre a aplicação com Ctrl+C e use `docker compose stop` para preservar os volumes.
 
 ## Evidências do incremento 001
 
@@ -95,7 +95,7 @@ curl -i "http://localhost:8080/pagamentos/SEU_SAGA_ID"
 
 - Repita o curl de criação mantendo KEY para receber 200 com o mesmo sagaId. Espaços, pontos e hífens são equivalentes. Trocar pela representação de 44 dígitos com a mesma chave gera 409. Uma chave nova cria uma operação distinta.
 - Com uma chave nova, use `00191234556789012345767890123457916660000030000`. O formato válido permite 202. O DV incorreto provoca REJEITADO com INVALID_CHECK_DIGIT no GET. Formato inválido, valor informado pelo cliente ou falta de chave retornam 400.
-- Para um boleto válido, o GET converge para VALIDADO, valor 300, VALIDAR com SUCESSO e RESERVAR com EXECUTANDO após ACK. O status indica espera pelo Balance. Nenhum saldo foi reservado. Não há conclusão ou liquidação neste incremento.
+- No 004, VALIDADO é intermediário. Com saldo suficiente, a Saga avança até LIQUIDACAO_ENVIADA. Consulte abaixo as contas disponíveis e o limite deste fluxo.
 
 ### Persistência e entrega
 
@@ -125,7 +125,43 @@ FROM payment.outbox_events WHERE saga_id = '<UUID>' ORDER BY created_at;
 
 O Compose inicia o Kafbat Kafka UI em [localhost:8081](http://localhost:8081). O painel é local, sem login e em modo somente leitura. Aguarde o cluster `boleto-local` ficar ONLINE. Para iniciar o painel e seu broker, use `docker compose up -d kafka-ui`. Para parar apenas o painel, use `docker compose stop kafka-ui`.
 
-- Em **Topics**, selecione um tópico e abra **Messages**. A chave da mensagem é o sagaId. Acompanhe a validação em `payment.commands`, o resultado em `saga.results` e o pedido de reserva em `balance.commands`.
-- Em **Consumer Groups**, consulte membros e lag de `payment-command-consumer` e `saga-result-consumer`. Lag zero indica que o grupo alcançou os offsets disponíveis. A conclusão do pagamento deve ser consultada pelo GET.
+- Em **Topics**, selecione um tópico e abra **Messages**. A chave da mensagem é o sagaId. Acompanhe a validação em `payment.commands`, o resultado em `saga.results` o pedido de reserva em `balance.commands`, a resposta em `saga.results` e a intenção de liquidação em `settlement.commands`.
+- Em **Consumer Groups**, consulte membros e lag de `payment-command-consumer`, `saga-result-consumer` e `balance-command-consumer`. Lag zero indica que o grupo alcançou os offsets disponíveis. A conclusão do pagamento deve ser consultada pelo GET.
 
 O painel usa o endereço interno `kafka:29092`. A aplicação no Mac continua usando `localhost:9092`. A interface permite visualizar os payloads, portanto use somente dados fictícios.
+
+## 004 — Balance
+
+[Especificação](docs/specs/004-balance/spec.md) · [Plano](docs/specs/004-balance/plan.md)
+
+A V3 cria quatro tabelas e duas contas fictícias. Os saldos iniciais só são inseridos pela migration. Reiniciar a aplicação preserva as movimentações. Pare qualquer versão anterior da aplicação antes de iniciar esta versão. Um grupo novo lê desde o início do log retido. Pedidos antigos em balance.commands podem afetar essas contas ou resultar em ACCOUNT_NOT_FOUND.
+
+| contaId | Disponível inicial | Reservado inicial |
+|---|---:|---:|
+| 12b2d3e4-1234-4567-8901-123456789012 | R$ 1.000,00 | R$ 0,00 |
+| 12b2d3e4-1234-4567-8901-123456789013 | R$ 50,00 | R$ 0,00 |
+
+Use o POST do 003 com o boleto de R$ 300,00 e uma chave nova para cada conta. Consulte o caminho retornado no header Location.
+
+- Com R$ 1.000,00 iniciais, ficam R$ 700,00 disponíveis e R$ 300,00 reservados. O histórico registra SALDO_RESERVADO. A mesma transação de Payment grava o identificador da reserva, LIQUIDACAO_ENVIADA, o step LIQUIDAR em execução e SettlePayment. Não existe consumidor de liquidação nesta versão. A reserva permanece ativa mesmo após o deadline.
+- Com R$ 50,00, o GET retorna REJEITADO, step 2 em FALHA e INSUFFICIENT_BALANCE. O saldo não muda. Uma conta inexistente gera ACCOUNT_NOT_FOUND.
+
+Para conferir as contas e os resultados sem exibir os envelopes, execute no PostgreSQL local:
+
+```sql
+SELECT id, available_balance, reserved_balance FROM balance.accounts
+WHERE id IN ('12b2d3e4-1234-4567-8901-123456789012', '12b2d3e4-1234-4567-8901-123456789013');
+SELECT id, amount, status FROM balance.reservations WHERE saga_id = '<UUID>';
+SELECT message_type, outcome, reason FROM balance.processed_messages WHERE saga_id = '<UUID>';
+SELECT event_type, status, attempts FROM balance.outbox_events WHERE saga_id = '<UUID>';
+```
+
+### Garantias e limites
+
+O grupo balance-command-consumer processa cada comando em transação local com Inbox, lock de conta, efeito e Outbox. O publisher compartilhado envia o resultado após commit, sem segurar o lock. A Inbox preserva a primeira decisão de reserva inclusive em rejeições. Um novo messageId equivalente recebe uma nova resposta com a mesma decisão. Uma repetição do mesmo messageId não cria outra resposta. Divergências ficam registradas como CONFLICT na Inbox, sem evento de rejeição. Falha técnica desfaz a transação.
+
+ConfirmBalance reduz apenas o reservado. ReleaseBalance devolve o reservado ao disponível. A reserva só pode sair de RESERVED uma vez. Balance confia nos comandos internos do orquestrador. O 004 não dispara confirmação ou liberação por conta própria. A liquidação e sua integração permanecem fora deste incremento.
+
+### Evidências de execução
+
+Em 16/12/2026, com PostgreSQL e Kafka isolados, `mvn test` passou em 33 testes e `mvn clean verify` passou nos mesmos 33 mais 34 de integração. BalanceIT verificou a espera real por lock via pg_blocking_pids, disputa de saldo, concorrência entre comandos, rollback e repetições. PaymentIT verificou o fluxo Kafka até a intenção de liquidação, rejeição e redelivery. Uma verificação adicional com o participante isolado publicou comandos repetidos pelo Kafka e conferiu BalanceConfirmed e BalanceReleased sem simular resultados de Settlement.
