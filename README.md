@@ -1,0 +1,57 @@
+# Pagamento assíncrono de boletos
+
+Fundação de um monólito modular em Java 21 e Spring Boot 3.5.16. A aplicação cria a estrutura do banco e os tópicos Kafka. Ainda não há rotas de negócio, consumidores ou processamento de pagamentos.
+
+- [Guia de desenvolvimento](AGENTS.md)
+- [Escopo e critérios de aceite](docs/specs/001-fundacao/spec.md)
+- [Plano e verificações](docs/specs/001-fundacao/plan.md)
+
+## Documentação de referência
+
+- [RFC-001 v1.1](docs/RFC.md) — decisões de arquitetura, regras e testes.
+- [OpenAPI v1.1.0](docs/contracts/openapi.yaml) — interface REST.
+- [AsyncAPI v1.1.0](docs/contracts/asyncapi.yaml) — mensagens e tópicos Kafka.
+- [Desenho do Excalidraw em PNG](docs/diagrams/arquitetura.png) — arquitetura, fluxos da Saga e modelo de dados.
+
+Nos fluxos do desenho, leia `payment.command` como `payment.commands`, conforme o AsyncAPI. A RFC define as transições e os contratos definem as interfaces.
+
+## Executar localmente
+
+Use JDK 21, Docker Compose v2 e acesso à internet na primeira execução. O Maven Wrapper 3.3.4 baixa o Maven 3.9.11. Execute na raiz do repositório, com as portas 5432, 9092 e 8080 livres.
+
+```sh
+./mvnw -v
+./mvnw test
+docker compose config -q
+docker compose up -d --wait
+./mvnw verify
+./mvnw spring-boot:run
+```
+
+Confira se o primeiro comando mostra Java 21. O teste de configuração dispensa serviços externos. A fase verify exige as duas dependências reais e aplica migrations. Use apenas um banco local dedicado. O Spring Web mantém o processo HTTP ativo na porta 8080. Uma resposta 404 na raiz é esperada.
+
+O Compose publica as portas apenas em loopback. Por padrão, a aplicação usa PostgreSQL 16.16 em `jdbc:postgresql://localhost:5432/boleto_payment` e Kafka 3.9.1 em `localhost:9092`. Para alterar as conexões, exporte `DB_URL`, `DB_USER`, `DB_PASSWORD` e `KAFKA_BOOTSTRAP_SERVERS` conforme necessário. As credenciais padrão são fictícias. O PostgreSQL inicializa o usuário e a senha somente no primeiro uso do volume.
+
+## Conferir o ambiente
+
+Em outro terminal, verifique os serviços, os schemas e os tópicos.
+
+```sh
+docker compose ps
+docker compose exec postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "\dn" -c "SELECT version, success FROM flyway_schema_history"'
+docker compose exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --describe
+```
+
+A V1 deve aparecer uma vez com sucesso. Confira os schemas `payment`, `balance` e `settlement`. Os tópicos `payment.commands`, `balance.commands`, `settlement.commands` e `saga.results` devem ter três partições e uma réplica cada. O broker único não tolera a perda do nó. Encerre a aplicação com Ctrl+C e use `docker compose stop` para preservar os volumes.
+
+## Evidências do incremento 001
+
+Em 16/12/2026, com JDK 21, Maven 3.9.11 e Docker Compose v5.8.1, `docker compose config -q` passou e `docker compose ps` mostrou PostgreSQL 16.16 e Kafka 3.9.1 saudáveis.
+
+`mvn clean verify` concluiu com sucesso. Os três testes passaram sem falhas, erros ou testes ignorados.
+
+- KafkaConfigurationTest verificou a idempotência do produtor, acks=all e o auto-commit desativado.
+- FoundationIT iniciou a aplicação duas vezes. O Flyway aplicou a V1 uma vez e os três schemas mantiveram seus identificadores.
+- KafkaTopicsIT confirmou os mesmos IDs dos quatro tópicos após reiniciar o contexto Kafka, com três partições e uma réplica cada.
+
+A consulta direta ao PostgreSQL confirmou os três schemas e uma única V1 bem-sucedida. A CLI do Kafka confirmou a topologia dos quatro tópicos. Os testes reiniciaram os contextos Spring e mantiveram os contêineres em execução.

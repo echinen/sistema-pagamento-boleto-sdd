@@ -1,0 +1,1095 @@
+asyncapi: 3.0.0
+info:
+  title: Boleto Payment — Kafka Contracts
+  version: 1.1.0
+  description: V1 modular monolith (RFC-001 v1.1). At-least-once; transactional inbox/outbox; ACK only after commit.
+    Same outbox delivery retains messageId. A new equivalent logical command has a new messageId, same sagaId and
+    business identifiers, and returns the persisted effect without applying it twice. Technical failures never imply
+    definitive business rejection; exhausted retries remain visible for recovery. ValidatePayment preserves normalized
+    input and PaymentValidated returns the canonical barcode. LIQUIDACAO_ENVIADA means durable dispatch intent,
+    not broker ACK. No new SettlePayment on ambiguous timeout; query by sagaId. First deployed envelope version
+    remains 1.
+defaultContentType: application/json
+servers:
+  local:
+    host: localhost:9092
+    protocol: kafka
+    description: Local broker; 3 partitions per topic, replication factor 1. Producer acks=all, idempotence enabled;
+      consumer auto commit disabled.
+channels:
+  payment_commands:
+    address: payment.commands
+    messages:
+      ValidatePayment:
+        $ref: '#/components/messages/ValidatePayment'
+    servers:
+    - $ref: '#/servers/local'
+    bindings:
+      kafka:
+        partitions: 3
+        replicas: 1
+        bindingVersion: 0.5.0
+  balance_commands:
+    address: balance.commands
+    messages:
+      ReserveBalance:
+        $ref: '#/components/messages/ReserveBalance'
+      ConfirmBalance:
+        $ref: '#/components/messages/ConfirmBalance'
+      ReleaseBalance:
+        $ref: '#/components/messages/ReleaseBalance'
+    servers:
+    - $ref: '#/servers/local'
+    bindings:
+      kafka:
+        partitions: 3
+        replicas: 1
+        bindingVersion: 0.5.0
+  settlement_commands:
+    address: settlement.commands
+    messages:
+      SettlePayment:
+        $ref: '#/components/messages/SettlePayment'
+      QuerySettlement:
+        $ref: '#/components/messages/QuerySettlement'
+    servers:
+    - $ref: '#/servers/local'
+    bindings:
+      kafka:
+        partitions: 3
+        replicas: 1
+        bindingVersion: 0.5.0
+  saga_results:
+    address: saga.results
+    messages:
+      PaymentValidated:
+        $ref: '#/components/messages/PaymentValidated'
+      PaymentRejected:
+        $ref: '#/components/messages/PaymentRejected'
+      BalanceReserved:
+        $ref: '#/components/messages/BalanceReserved'
+      BalanceRejected:
+        $ref: '#/components/messages/BalanceRejected'
+      BalanceConfirmed:
+        $ref: '#/components/messages/BalanceConfirmed'
+      BalanceReleased:
+        $ref: '#/components/messages/BalanceReleased'
+      PaymentSettled:
+        $ref: '#/components/messages/PaymentSettled'
+      SettlementFailed:
+        $ref: '#/components/messages/SettlementFailed'
+      SettlementStatusReported:
+        $ref: '#/components/messages/SettlementStatusReported'
+    servers:
+    - $ref: '#/servers/local'
+    bindings:
+      kafka:
+        partitions: 3
+        replicas: 1
+        bindingVersion: 0.5.0
+operations:
+  send_payment_commands:
+    action: send
+    channel:
+      $ref: '#/channels/payment_commands'
+    messages:
+    - $ref: '#/channels/payment_commands/messages/ValidatePayment'
+  receive_payment_commands:
+    action: receive
+    channel:
+      $ref: '#/channels/payment_commands'
+    messages:
+    - $ref: '#/channels/payment_commands/messages/ValidatePayment'
+    bindings:
+      kafka:
+        groupId:
+          type: string
+          enum:
+          - payment-command-consumer
+        bindingVersion: 0.5.0
+  send_balance_commands:
+    action: send
+    channel:
+      $ref: '#/channels/balance_commands'
+    messages:
+    - $ref: '#/channels/balance_commands/messages/ReserveBalance'
+    - $ref: '#/channels/balance_commands/messages/ConfirmBalance'
+    - $ref: '#/channels/balance_commands/messages/ReleaseBalance'
+  receive_balance_commands:
+    action: receive
+    channel:
+      $ref: '#/channels/balance_commands'
+    messages:
+    - $ref: '#/channels/balance_commands/messages/ReserveBalance'
+    - $ref: '#/channels/balance_commands/messages/ConfirmBalance'
+    - $ref: '#/channels/balance_commands/messages/ReleaseBalance'
+    bindings:
+      kafka:
+        groupId:
+          type: string
+          enum:
+          - balance-command-consumer
+        bindingVersion: 0.5.0
+  send_settlement_commands:
+    action: send
+    channel:
+      $ref: '#/channels/settlement_commands'
+    messages:
+    - $ref: '#/channels/settlement_commands/messages/SettlePayment'
+    - $ref: '#/channels/settlement_commands/messages/QuerySettlement'
+  receive_settlement_commands:
+    action: receive
+    channel:
+      $ref: '#/channels/settlement_commands'
+    messages:
+    - $ref: '#/channels/settlement_commands/messages/SettlePayment'
+    - $ref: '#/channels/settlement_commands/messages/QuerySettlement'
+    bindings:
+      kafka:
+        groupId:
+          type: string
+          enum:
+          - settlement-command-consumer
+        bindingVersion: 0.5.0
+  send_saga_results:
+    action: send
+    channel:
+      $ref: '#/channels/saga_results'
+    messages:
+    - $ref: '#/channels/saga_results/messages/PaymentValidated'
+    - $ref: '#/channels/saga_results/messages/PaymentRejected'
+    - $ref: '#/channels/saga_results/messages/BalanceReserved'
+    - $ref: '#/channels/saga_results/messages/BalanceRejected'
+    - $ref: '#/channels/saga_results/messages/BalanceConfirmed'
+    - $ref: '#/channels/saga_results/messages/BalanceReleased'
+    - $ref: '#/channels/saga_results/messages/PaymentSettled'
+    - $ref: '#/channels/saga_results/messages/SettlementFailed'
+    - $ref: '#/channels/saga_results/messages/SettlementStatusReported'
+  receive_saga_results:
+    action: receive
+    channel:
+      $ref: '#/channels/saga_results'
+    messages:
+    - $ref: '#/channels/saga_results/messages/PaymentValidated'
+    - $ref: '#/channels/saga_results/messages/PaymentRejected'
+    - $ref: '#/channels/saga_results/messages/BalanceReserved'
+    - $ref: '#/channels/saga_results/messages/BalanceRejected'
+    - $ref: '#/channels/saga_results/messages/BalanceConfirmed'
+    - $ref: '#/channels/saga_results/messages/BalanceReleased'
+    - $ref: '#/channels/saga_results/messages/PaymentSettled'
+    - $ref: '#/channels/saga_results/messages/SettlementFailed'
+    - $ref: '#/channels/saga_results/messages/SettlementStatusReported'
+    bindings:
+      kafka:
+        groupId:
+          type: string
+          enum:
+          - saga-result-consumer
+        bindingVersion: 0.5.0
+components:
+  messages:
+    ValidatePayment:
+      name: ValidatePayment
+      contentType: application/json
+      correlationId:
+        location: $message.payload#/correlationId
+      bindings:
+        kafka:
+          key:
+            type: string
+            format: uuid
+            description: Must equal sagaId in envelope.
+          bindingVersion: 0.5.0
+      payload:
+        type: object
+        additionalProperties: false
+        properties:
+          messageId: &id001
+            type: string
+            format: uuid
+          messageType:
+            type: string
+            enum:
+            - ValidatePayment
+          messageVersion:
+            type: integer
+            enum:
+            - 1
+          sagaId: *id001
+          correlationId: *id001
+          causationId:
+            type:
+            - string
+            - 'null'
+            format: uuid
+          occurredAt: &id002
+            type: string
+            format: date-time
+          payload:
+            $ref: '#/components/schemas/ValidatePaymentPayload'
+        required:
+        - messageId
+        - messageType
+        - messageVersion
+        - sagaId
+        - correlationId
+        - causationId
+        - occurredAt
+        - payload
+      examples:
+      - name: originalLine47
+        payload:
+          messageId: b1c2d3e4-1234-4567-8901-123456789012
+          messageType: ValidatePayment
+          messageVersion: 1
+          sagaId: 12b2d3e4-1234-4567-8901-123456789012
+          correlationId: 12b2d3e4-1234-4567-8901-123456789012
+          causationId: null
+          occurredAt: '2026-12-16T12:00:00Z'
+          payload:
+            paymentId: b1c2d3e4-1234-4567-8901-123456789012
+            accountId: 12b2d3e4-1234-4567-8901-123456789012
+            code: 00191234546789012345767890123457916660000030000
+    ReserveBalance:
+      name: ReserveBalance
+      contentType: application/json
+      correlationId:
+        location: $message.payload#/correlationId
+      bindings:
+        kafka:
+          key:
+            type: string
+            format: uuid
+            description: Must equal sagaId in envelope.
+          bindingVersion: 0.5.0
+      payload:
+        type: object
+        additionalProperties: false
+        properties:
+          messageId: *id001
+          messageType:
+            type: string
+            enum:
+            - ReserveBalance
+          messageVersion:
+            type: integer
+            enum:
+            - 1
+          sagaId: *id001
+          correlationId: *id001
+          causationId:
+            type:
+            - string
+            - 'null'
+            format: uuid
+          occurredAt: *id002
+          payload:
+            $ref: '#/components/schemas/ReserveBalancePayload'
+        required:
+        - messageId
+        - messageType
+        - messageVersion
+        - sagaId
+        - correlationId
+        - causationId
+        - occurredAt
+        - payload
+    ConfirmBalance:
+      name: ConfirmBalance
+      contentType: application/json
+      correlationId:
+        location: $message.payload#/correlationId
+      bindings:
+        kafka:
+          key:
+            type: string
+            format: uuid
+            description: Must equal sagaId in envelope.
+          bindingVersion: 0.5.0
+      payload:
+        type: object
+        additionalProperties: false
+        properties:
+          messageId: *id001
+          messageType:
+            type: string
+            enum:
+            - ConfirmBalance
+          messageVersion:
+            type: integer
+            enum:
+            - 1
+          sagaId: *id001
+          correlationId: *id001
+          causationId:
+            type:
+            - string
+            - 'null'
+            format: uuid
+          occurredAt: *id002
+          payload:
+            $ref: '#/components/schemas/ConfirmBalancePayload'
+        required:
+        - messageId
+        - messageType
+        - messageVersion
+        - sagaId
+        - correlationId
+        - causationId
+        - occurredAt
+        - payload
+    ReleaseBalance:
+      name: ReleaseBalance
+      contentType: application/json
+      correlationId:
+        location: $message.payload#/correlationId
+      bindings:
+        kafka:
+          key:
+            type: string
+            format: uuid
+            description: Must equal sagaId in envelope.
+          bindingVersion: 0.5.0
+      payload:
+        type: object
+        additionalProperties: false
+        properties:
+          messageId: *id001
+          messageType:
+            type: string
+            enum:
+            - ReleaseBalance
+          messageVersion:
+            type: integer
+            enum:
+            - 1
+          sagaId: *id001
+          correlationId: *id001
+          causationId:
+            type:
+            - string
+            - 'null'
+            format: uuid
+          occurredAt: *id002
+          payload:
+            $ref: '#/components/schemas/ReleaseBalancePayload'
+        required:
+        - messageId
+        - messageType
+        - messageVersion
+        - sagaId
+        - correlationId
+        - causationId
+        - occurredAt
+        - payload
+    SettlePayment:
+      name: SettlePayment
+      contentType: application/json
+      correlationId:
+        location: $message.payload#/correlationId
+      bindings:
+        kafka:
+          key:
+            type: string
+            format: uuid
+            description: Must equal sagaId in envelope.
+          bindingVersion: 0.5.0
+      payload:
+        type: object
+        additionalProperties: false
+        properties:
+          messageId: *id001
+          messageType:
+            type: string
+            enum:
+            - SettlePayment
+          messageVersion:
+            type: integer
+            enum:
+            - 1
+          sagaId: *id001
+          correlationId: *id001
+          causationId:
+            type:
+            - string
+            - 'null'
+            format: uuid
+          occurredAt: *id002
+          payload:
+            $ref: '#/components/schemas/SettlePaymentPayload'
+        required:
+        - messageId
+        - messageType
+        - messageVersion
+        - sagaId
+        - correlationId
+        - causationId
+        - occurredAt
+        - payload
+    QuerySettlement:
+      name: QuerySettlement
+      contentType: application/json
+      correlationId:
+        location: $message.payload#/correlationId
+      bindings:
+        kafka:
+          key:
+            type: string
+            format: uuid
+            description: Must equal sagaId in envelope.
+          bindingVersion: 0.5.0
+      payload:
+        type: object
+        additionalProperties: false
+        properties:
+          messageId: *id001
+          messageType:
+            type: string
+            enum:
+            - QuerySettlement
+          messageVersion:
+            type: integer
+            enum:
+            - 1
+          sagaId: *id001
+          correlationId: *id001
+          causationId:
+            type:
+            - string
+            - 'null'
+            format: uuid
+          occurredAt: *id002
+          payload:
+            $ref: '#/components/schemas/QuerySettlementPayload'
+        required:
+        - messageId
+        - messageType
+        - messageVersion
+        - sagaId
+        - correlationId
+        - causationId
+        - occurredAt
+        - payload
+    PaymentValidated:
+      name: PaymentValidated
+      contentType: application/json
+      correlationId:
+        location: $message.payload#/correlationId
+      bindings:
+        kafka:
+          key:
+            type: string
+            format: uuid
+            description: Must equal sagaId in envelope.
+          bindingVersion: 0.5.0
+      payload:
+        type: object
+        additionalProperties: false
+        properties:
+          messageId: *id001
+          messageType:
+            type: string
+            enum:
+            - PaymentValidated
+          messageVersion:
+            type: integer
+            enum:
+            - 1
+          sagaId: *id001
+          correlationId: *id001
+          causationId:
+            type:
+            - string
+            - 'null'
+            format: uuid
+          occurredAt: *id002
+          payload:
+            $ref: '#/components/schemas/PaymentValidatedPayload'
+        required:
+        - messageId
+        - messageType
+        - messageVersion
+        - sagaId
+        - correlationId
+        - causationId
+        - occurredAt
+        - payload
+      examples:
+      - name: canonicalBarcode
+        payload:
+          messageId: b1c2d3e4-1234-4567-8901-123456789012
+          messageType: PaymentValidated
+          messageVersion: 1
+          sagaId: 12b2d3e4-1234-4567-8901-123456789012
+          correlationId: 12b2d3e4-1234-4567-8901-123456789012
+          causationId: d1c2d3e4-1234-4567-8901-123456789012
+          occurredAt: '2026-12-16T12:00:00Z'
+          payload:
+            barcode: 00199166600000300001234567890123456789012345
+            amount: 300
+    PaymentRejected:
+      name: PaymentRejected
+      contentType: application/json
+      correlationId:
+        location: $message.payload#/correlationId
+      bindings:
+        kafka:
+          key:
+            type: string
+            format: uuid
+            description: Must equal sagaId in envelope.
+          bindingVersion: 0.5.0
+      payload:
+        type: object
+        additionalProperties: false
+        properties:
+          messageId: *id001
+          messageType:
+            type: string
+            enum:
+            - PaymentRejected
+          messageVersion:
+            type: integer
+            enum:
+            - 1
+          sagaId: *id001
+          correlationId: *id001
+          causationId:
+            type:
+            - string
+            - 'null'
+            format: uuid
+          occurredAt: *id002
+          payload:
+            $ref: '#/components/schemas/PaymentRejectedPayload'
+        required:
+        - messageId
+        - messageType
+        - messageVersion
+        - sagaId
+        - correlationId
+        - causationId
+        - occurredAt
+        - payload
+    BalanceReserved:
+      name: BalanceReserved
+      contentType: application/json
+      correlationId:
+        location: $message.payload#/correlationId
+      bindings:
+        kafka:
+          key:
+            type: string
+            format: uuid
+            description: Must equal sagaId in envelope.
+          bindingVersion: 0.5.0
+      payload:
+        type: object
+        additionalProperties: false
+        properties:
+          messageId: *id001
+          messageType:
+            type: string
+            enum:
+            - BalanceReserved
+          messageVersion:
+            type: integer
+            enum:
+            - 1
+          sagaId: *id001
+          correlationId: *id001
+          causationId:
+            type:
+            - string
+            - 'null'
+            format: uuid
+          occurredAt: *id002
+          payload:
+            $ref: '#/components/schemas/BalanceReservedPayload'
+        required:
+        - messageId
+        - messageType
+        - messageVersion
+        - sagaId
+        - correlationId
+        - causationId
+        - occurredAt
+        - payload
+    BalanceRejected:
+      name: BalanceRejected
+      contentType: application/json
+      correlationId:
+        location: $message.payload#/correlationId
+      bindings:
+        kafka:
+          key:
+            type: string
+            format: uuid
+            description: Must equal sagaId in envelope.
+          bindingVersion: 0.5.0
+      payload:
+        type: object
+        additionalProperties: false
+        properties:
+          messageId: *id001
+          messageType:
+            type: string
+            enum:
+            - BalanceRejected
+          messageVersion:
+            type: integer
+            enum:
+            - 1
+          sagaId: *id001
+          correlationId: *id001
+          causationId:
+            type:
+            - string
+            - 'null'
+            format: uuid
+          occurredAt: *id002
+          payload:
+            $ref: '#/components/schemas/BalanceRejectedPayload'
+        required:
+        - messageId
+        - messageType
+        - messageVersion
+        - sagaId
+        - correlationId
+        - causationId
+        - occurredAt
+        - payload
+    BalanceConfirmed:
+      name: BalanceConfirmed
+      contentType: application/json
+      correlationId:
+        location: $message.payload#/correlationId
+      bindings:
+        kafka:
+          key:
+            type: string
+            format: uuid
+            description: Must equal sagaId in envelope.
+          bindingVersion: 0.5.0
+      payload:
+        type: object
+        additionalProperties: false
+        properties:
+          messageId: *id001
+          messageType:
+            type: string
+            enum:
+            - BalanceConfirmed
+          messageVersion:
+            type: integer
+            enum:
+            - 1
+          sagaId: *id001
+          correlationId: *id001
+          causationId:
+            type:
+            - string
+            - 'null'
+            format: uuid
+          occurredAt: *id002
+          payload:
+            $ref: '#/components/schemas/BalanceConfirmedPayload'
+        required:
+        - messageId
+        - messageType
+        - messageVersion
+        - sagaId
+        - correlationId
+        - causationId
+        - occurredAt
+        - payload
+    BalanceReleased:
+      name: BalanceReleased
+      contentType: application/json
+      correlationId:
+        location: $message.payload#/correlationId
+      bindings:
+        kafka:
+          key:
+            type: string
+            format: uuid
+            description: Must equal sagaId in envelope.
+          bindingVersion: 0.5.0
+      payload:
+        type: object
+        additionalProperties: false
+        properties:
+          messageId: *id001
+          messageType:
+            type: string
+            enum:
+            - BalanceReleased
+          messageVersion:
+            type: integer
+            enum:
+            - 1
+          sagaId: *id001
+          correlationId: *id001
+          causationId:
+            type:
+            - string
+            - 'null'
+            format: uuid
+          occurredAt: *id002
+          payload:
+            $ref: '#/components/schemas/BalanceReleasedPayload'
+        required:
+        - messageId
+        - messageType
+        - messageVersion
+        - sagaId
+        - correlationId
+        - causationId
+        - occurredAt
+        - payload
+    PaymentSettled:
+      name: PaymentSettled
+      contentType: application/json
+      correlationId:
+        location: $message.payload#/correlationId
+      bindings:
+        kafka:
+          key:
+            type: string
+            format: uuid
+            description: Must equal sagaId in envelope.
+          bindingVersion: 0.5.0
+      payload:
+        type: object
+        additionalProperties: false
+        properties:
+          messageId: *id001
+          messageType:
+            type: string
+            enum:
+            - PaymentSettled
+          messageVersion:
+            type: integer
+            enum:
+            - 1
+          sagaId: *id001
+          correlationId: *id001
+          causationId:
+            type:
+            - string
+            - 'null'
+            format: uuid
+          occurredAt: *id002
+          payload:
+            $ref: '#/components/schemas/PaymentSettledPayload'
+        required:
+        - messageId
+        - messageType
+        - messageVersion
+        - sagaId
+        - correlationId
+        - causationId
+        - occurredAt
+        - payload
+    SettlementFailed:
+      name: SettlementFailed
+      contentType: application/json
+      correlationId:
+        location: $message.payload#/correlationId
+      bindings:
+        kafka:
+          key:
+            type: string
+            format: uuid
+            description: Must equal sagaId in envelope.
+          bindingVersion: 0.5.0
+      payload:
+        type: object
+        additionalProperties: false
+        properties:
+          messageId: *id001
+          messageType:
+            type: string
+            enum:
+            - SettlementFailed
+          messageVersion:
+            type: integer
+            enum:
+            - 1
+          sagaId: *id001
+          correlationId: *id001
+          causationId:
+            type:
+            - string
+            - 'null'
+            format: uuid
+          occurredAt: *id002
+          payload:
+            $ref: '#/components/schemas/SettlementFailedPayload'
+        required:
+        - messageId
+        - messageType
+        - messageVersion
+        - sagaId
+        - correlationId
+        - causationId
+        - occurredAt
+        - payload
+    SettlementStatusReported:
+      name: SettlementStatusReported
+      contentType: application/json
+      correlationId:
+        location: $message.payload#/correlationId
+      bindings:
+        kafka:
+          key:
+            type: string
+            format: uuid
+            description: Must equal sagaId in envelope.
+          bindingVersion: 0.5.0
+      payload:
+        type: object
+        additionalProperties: false
+        properties:
+          messageId: *id001
+          messageType:
+            type: string
+            enum:
+            - SettlementStatusReported
+          messageVersion:
+            type: integer
+            enum:
+            - 1
+          sagaId: *id001
+          correlationId: *id001
+          causationId:
+            type:
+            - string
+            - 'null'
+            format: uuid
+          occurredAt: *id002
+          payload:
+            $ref: '#/components/schemas/SettlementStatusReportedPayload'
+        required:
+        - messageId
+        - messageType
+        - messageVersion
+        - sagaId
+        - correlationId
+        - causationId
+        - occurredAt
+        - payload
+      examples:
+      - name: notFound
+        payload:
+          messageId: b1c2d3e4-1234-4567-8901-123456789012
+          messageType: SettlementStatusReported
+          messageVersion: 1
+          sagaId: 12b2d3e4-1234-4567-8901-123456789012
+          correlationId: 12b2d3e4-1234-4567-8901-123456789012
+          causationId: d1c2d3e4-1234-4567-8901-123456789012
+          occurredAt: '2026-12-16T12:00:00Z'
+          payload:
+            settlementId: null
+            status: NOT_FOUND
+            failureReason: null
+      - name: settled
+        payload:
+          messageId: b1c2d3e4-1234-4567-8901-123456789012
+          messageType: SettlementStatusReported
+          messageVersion: 1
+          sagaId: 12b2d3e4-1234-4567-8901-123456789012
+          correlationId: 12b2d3e4-1234-4567-8901-123456789012
+          causationId: d1c2d3e4-1234-4567-8901-123456789012
+          occurredAt: '2026-12-16T12:00:00Z'
+          payload:
+            settlementId: b1c2d3e4-1234-4567-8901-123456789012
+            status: SETTLED
+            failureReason: null
+  schemas:
+    ValidatePaymentPayload:
+      type: object
+      additionalProperties: false
+      properties:
+        paymentId: *id001
+        accountId: *id001
+        code:
+          type: string
+          pattern: ^(?:[0-9]{44}|[0-9]{47}|[0-9]{48})$
+          description: Original normalized digits, including line-specific verification digits. No formatting characters;
+            validation precedes conversion to barcode.
+      required:
+      - paymentId
+      - accountId
+      - code
+    ReserveBalancePayload:
+      type: object
+      additionalProperties: false
+      properties:
+        accountId: *id001
+        amount: &id003
+          type: number
+          exclusiveMinimum: 0
+          multipleOf: 0.01
+      required:
+      - accountId
+      - amount
+    ConfirmBalancePayload:
+      type: object
+      additionalProperties: false
+      properties:
+        reservationId: *id001
+      required:
+      - reservationId
+      description: Confirm same reserved amount by reservationId and sagaId. Equivalent retries return persisted
+        confirmation without another debit.
+    ReleaseBalancePayload:
+      type: object
+      additionalProperties: false
+      properties:
+        reservationId: *id001
+      required:
+      - reservationId
+      description: Release same reserved amount by reservationId and sagaId only after definitive settlement failure.
+        Equivalent retries return persisted release without another credit.
+    SettlePaymentPayload:
+      type: object
+      additionalProperties: false
+      properties:
+        barcode: &id004
+          type: string
+          pattern: ^[0-9]{44}$
+        amount: *id003
+      required:
+      - barcode
+      - amount
+    QuerySettlementPayload:
+      type: object
+      additionalProperties: false
+      properties: {}
+      description: Query persisted settlement by sagaId from envelope; never starts new settlement.
+    PaymentValidatedPayload:
+      type: object
+      additionalProperties: false
+      properties:
+        amount: *id003
+        barcode: *id004
+      required:
+      - barcode
+      - amount
+      description: Validation succeeded; barcode is the verified canonical 44-digit representation and amount is
+        determined by the backend.
+    PaymentRejectedPayload:
+      type: object
+      additionalProperties: false
+      properties:
+        reason: &id005
+          type: string
+      required:
+      - reason
+      description: Definitive business rejection only; reason is a sanitized code. No timeout, transport or unknown
+        outcome.
+    BalanceReservedPayload:
+      type: object
+      additionalProperties: false
+      properties:
+        reservationId: *id001
+      required:
+      - reservationId
+    BalanceRejectedPayload:
+      type: object
+      additionalProperties: false
+      properties:
+        reason: *id005
+      required:
+      - reason
+      description: Definitive business rejection only; reason is a sanitized code. No timeout, transport or unknown
+        outcome.
+    BalanceConfirmedPayload:
+      type: object
+      additionalProperties: false
+      properties:
+        reservationId: *id001
+      required:
+      - reservationId
+    BalanceReleasedPayload:
+      type: object
+      additionalProperties: false
+      properties:
+        reservationId: *id001
+      required:
+      - reservationId
+    PaymentSettledPayload:
+      type: object
+      additionalProperties: false
+      properties:
+        settlementId: *id001
+        settledAt: *id002
+      required:
+      - settlementId
+      - settledAt
+    SettlementFailedPayload:
+      type: object
+      additionalProperties: false
+      properties:
+        reason: *id005
+      required:
+      - reason
+      description: Definitive business rejection only; reason is a sanitized code. No timeout, transport or unknown
+        outcome.
+    SettlementStatusReportedPayload:
+      type: object
+      additionalProperties: false
+      properties:
+        settlementId:
+          type:
+          - string
+          - 'null'
+          format: uuid
+        status:
+          type: string
+          enum:
+          - SETTLED
+          - FAILED
+          - PROCESSING
+          - NOT_FOUND
+        failureReason:
+          type:
+          - string
+          - 'null'
+      required:
+      - settlementId
+      - status
+      - failureReason
+      description: SETTLED/FAILED/PROCESSING require non-null settlementId. FAILED requires definitive failureReason;
+        others have null failureReason. NOT_FOUND means settlementId=null and failureReason=null, not definitive
+        failure. Only definitive FAILED authorizes compensation.
+      allOf:
+      - if:
+          properties:
+            status:
+              const: NOT_FOUND
+        then:
+          properties:
+            settlementId:
+              type: 'null'
+            failureReason:
+              type: 'null'
+        else:
+          properties:
+            settlementId:
+              type: string
+              format: uuid
+      - if:
+          properties:
+            status:
+              const: FAILED
+        then:
+          properties:
+            failureReason:
+              type: string
+              minLength: 1
+        else:
+          properties:
+            failureReason:
+              type: 'null'

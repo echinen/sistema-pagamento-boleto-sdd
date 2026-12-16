@@ -1,0 +1,559 @@
+openapi: 3.0.3
+info:
+  title: Boleto Payment API
+  version: 1.1.0
+  description: 'Contratos REST da V1 do sistema de pagamento de boletos.
+
+    A consulta é síncrona; o pagamento é processado por uma Saga orquestrada assíncrona.
+
+    Saldo, beneficiário e liquidação são simulados. Não há integração bancária real.
+
+
+    Baseline alinhada RFC-001 v1.1. Nenhuma movimentação financeira real.'
+servers:
+- url: http://localhost:8080
+  description: Ambiente local
+security: []
+tags:
+- name: Boletos
+- name: Pagamentos
+paths:
+  /boletos/consulta:
+    post:
+      tags:
+      - Boletos
+      operationId: consultarBoleto
+      summary: Validar e consultar boleto
+      description: 'Normaliza sem descartar os DVs da representação original, valida os DVs/regras e devolve dados
+        e suas origens. Não cria Saga nem reserva saldo. Formato inválido: 400; regra/DV inválido: 422.'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ConsultaBoletoRequest'
+            examples:
+              bancario44:
+                value:
+                  codigo: 00199166600000300001234567890123456789012345
+              bancario47:
+                value:
+                  codigo: 00191234546789012345767890123457916660000030000
+              arrecadacao48:
+                value:
+                  codigo: '816100000032000012341236456789012345567890123456'
+      responses:
+        '200':
+          description: Boleto válido
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConsultaBoletoResponse'
+              examples:
+                bancario:
+                  value:
+                    codigoBarras: 00199166600000300001234567890123456789012345
+                    tipo: BANCARIO
+                    beneficiario: Empresa Simulada
+                    valor: 300
+                    vencimento: '2026-12-20'
+                    origemDados:
+                      beneficiario: SIMULADO
+                      valor: EXTRAIDO
+                      vencimento: EXTRAIDO
+                arrecadacao:
+                  value:
+                    codigoBarras: '81610000003000012341234567890123456789012345'
+                    tipo: ARRECADACAO
+                    beneficiario: Empresa Simulada
+                    valor: 300
+                    vencimento: null
+                    origemDados:
+                      beneficiario: SIMULADO
+                      valor: EXTRAIDO
+                      vencimento: NAO_DISPONIVEL
+                referenciaSimulada:
+                  value:
+                    codigoBarras: '81960000003000012341234567890123456789012345'
+                    tipo: ARRECADACAO
+                    beneficiario: Empresa Simulada
+                    valor: 100
+                    vencimento: null
+                    origemDados:
+                      beneficiario: SIMULADO
+                      valor: SIMULADO
+                      vencimento: NAO_DISPONIVEL
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '422':
+          description: Dígitos verificadores ou regras do boleto inválidos
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetail'
+              example:
+                type: about:blank
+                title: Boleto inválido
+                status: 422
+                detail: Dígito verificador inválido.
+                instance: /boletos/consulta
+                code: INVALID_CHECK_DIGIT
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /pagamentos:
+    post:
+      tags:
+      - Pagamentos
+      operationId: solicitarPagamento
+      summary: Solicitar pagamento assíncrono
+      description: 'Valida o formato, preserva a sequência original de 44/47/48 dígitos e registra pagamento, Saga
+        RECEBIDO, primeiro step PENDENTE e ValidatePayment no Outbox em uma transação local. Retorna após commit.
+        Valor e barcode canônico são determinados na validação de negócio assíncrona, que pode rejeitar a operação.
+
+        A chave é global nesta simulação. O hash considera contaId UUID normalizado e sequência original sem separadores.
+        Diferenças apenas de formatação são equivalentes; uma representação 44, 47 ou 48 diferente gera 409 para
+        a mesma chave, mesmo que identifique o mesmo boleto. Nova chave é outra operação lógica. Mesma chave e payload
+        equivalente recupera a Saga original (200), inclusive sob concorrência.'
+      parameters:
+      - name: Idempotency-Key
+        in: header
+        required: true
+        description: Chave opaca e não vazia, global no ambiente local, única por solicitação lógica.
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 255
+        example: 550e8400-e29b-41d4-a716-446655440000
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PagamentoRequest'
+            example:
+              codigo: 00191234546789012345767890123457916660000030000
+              contaId: 12b2d3e4-1234-4567-8901-123456789012
+      responses:
+        '202':
+          description: Nova solicitação persistida; não implica pagamento concluído.
+          headers:
+            Location:
+              $ref: '#/components/headers/PagamentoLocation'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PagamentoAceito'
+              example:
+                sagaId: b1c2d3e4-1234-4567-8901-123456789012
+                status: RECEBIDO
+                createdAt: '2026-12-15T22:00:00Z'
+        '200':
+          description: Solicitação idempotente repetida; retorna o identificador original e o estado atual.
+          headers:
+            Location:
+              $ref: '#/components/headers/PagamentoLocation'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PagamentoResumo'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '409':
+          description: Chave de idempotência já utilizada com payload diferente
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetail'
+              example:
+                type: about:blank
+                title: Idempotency conflict
+                status: 409
+                detail: Idempotency key already used with a different payload.
+                instance: /pagamentos
+                code: IDEMPOTENCY_CONFLICT
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /pagamentos/{sagaId}:
+    get:
+      tags:
+      - Pagamentos
+      operationId: consultarPagamento
+      summary: Consultar estado do pagamento
+      description: Retorna estado persistido, etapa atual, steps, motivo e recoveryRequired, inclusive após reinício.
+        Rejeição, compensação e pendências são retornadas com HTTP 200. Timeout de liquidação não equivale a falha.
+      parameters:
+      - name: sagaId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Saga encontrada
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PagamentoStatus'
+              examples:
+                concluido:
+                  value:
+                    sagaId: b1c2d3e4-1234-4567-8901-123456789012
+                    status: CONCLUIDO
+                    valor: 300.0
+                    currentStep: 4
+                    failureReason: null
+                    steps:
+                    - step: VALIDAR
+                      status: SUCESSO
+                    - step: RESERVAR
+                      status: SUCESSO
+                    - step: LIQUIDAR
+                      status: SUCESSO
+                    - step: CONFIRMAR
+                      status: SUCESSO
+                    recoveryRequired: false
+                compensado:
+                  value:
+                    sagaId: b1c2d3e4-1234-4567-8901-123456789012
+                    status: COMPENSADO
+                    valor: 300.0
+                    currentStep: 5
+                    failureReason: SETTLEMENT_FAILED
+                    steps:
+                    - step: VALIDAR
+                      status: SUCESSO
+                    - step: RESERVAR
+                      status: SUCESSO
+                    - step: LIQUIDAR
+                      status: FALHA
+                    - step: LIBERAR
+                      status: SUCESSO
+                    recoveryRequired: false
+                saldoInsuficiente:
+                  value:
+                    sagaId: b1c2d3e4-1234-4567-8901-123456789012
+                    status: REJEITADO
+                    valor: 300.0
+                    currentStep: 2
+                    failureReason: INSUFFICIENT_BALANCE
+                    steps:
+                    - step: VALIDAR
+                      status: SUCESSO
+                    - step: RESERVAR
+                      status: FALHA
+                    recoveryRequired: false
+                resultadoDesconhecido:
+                  value:
+                    sagaId: b1c2d3e4-1234-4567-8901-123456789012
+                    status: LIQUIDACAO_ENVIADA
+                    valor: 300.0
+                    currentStep: 3
+                    failureReason: SETTLEMENT_OUTCOME_UNKNOWN
+                    steps:
+                    - step: VALIDAR
+                      status: SUCESSO
+                    - step: RESERVAR
+                      status: SUCESSO
+                    - step: LIQUIDAR
+                      status: EXECUTANDO
+                      failureReason: SETTLEMENT_OUTCOME_UNKNOWN
+                    recoveryRequired: false
+                recuperacaoNecessaria:
+                  value:
+                    sagaId: b1c2d3e4-1234-4567-8901-123456789012
+                    status: LIQUIDACAO_ENVIADA
+                    valor: 300.0
+                    currentStep: 3
+                    failureReason: SETTLEMENT_OUTCOME_UNKNOWN
+                    steps:
+                    - step: VALIDAR
+                      status: SUCESSO
+                    - step: RESERVAR
+                      status: SUCESSO
+                    - step: LIQUIDAR
+                      status: EXECUTANDO
+                      failureReason: RECONCILIATION_RETRY_EXHAUSTED
+                    recoveryRequired: true
+                confirmacaoPendente:
+                  value:
+                    sagaId: b1c2d3e4-1234-4567-8901-123456789012
+                    status: LIQUIDADO
+                    valor: 300.0
+                    currentStep: 4
+                    failureReason: STEP_RETRY_EXHAUSTED
+                    steps:
+                    - step: VALIDAR
+                      status: SUCESSO
+                    - step: RESERVAR
+                      status: SUCESSO
+                    - step: LIQUIDAR
+                      status: SUCESSO
+                    - step: CONFIRMAR
+                      status: EXECUTANDO
+                      failureReason: STEP_RETRY_EXHAUSTED
+                    recoveryRequired: true
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          description: Saga inexistente
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetail'
+        '500':
+          $ref: '#/components/responses/InternalError'
+components:
+  headers:
+    PagamentoLocation:
+      description: URI para consulta da Saga original
+      schema:
+        type: string
+      example: /pagamentos/b1c2d3e4-1234-4567-8901-123456789012
+  responses:
+    BadRequest:
+      description: Requisição, identificador, formato ou header inválido
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetail'
+    InternalError:
+      description: Falha técnica inesperada, sem exposição de dados sensíveis
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetail'
+  schemas:
+    CodigoBoleto:
+      type: string
+      description: Sequência de 44, 47 ou 48 dígitos ASCII após remoção de espaços, pontos e hífens. Limite bruto
+        de 100 caracteres. O comprimento normalizado é verificado pelo servidor. DVs originais são preservados até
+        a validação; a conversão a 44 dígitos ocorre após verificar os DVs de campos.
+      minLength: 44
+      maxLength: 100
+      pattern: ^[0-9 .-]+$
+    ConsultaBoletoRequest:
+      type: object
+      required:
+      - codigo
+      properties:
+        codigo:
+          $ref: '#/components/schemas/CodigoBoleto'
+      additionalProperties: false
+    ConsultaBoletoResponse:
+      type: object
+      required:
+      - codigoBarras
+      - tipo
+      - beneficiario
+      - valor
+      - vencimento
+      - origemDados
+      properties:
+        codigoBarras:
+          type: string
+          pattern: ^[0-9]{44}$
+        tipo:
+          type: string
+          enum:
+          - BANCARIO
+          - ARRECADACAO
+        beneficiario:
+          type: string
+          description: 'Sempre simulado: Empresa Simulada.'
+          example: Empresa Simulada
+        valor:
+          type: number
+          minimum: 0
+          exclusiveMinimum: true
+          multipleOf: 0.01
+          description: Valor positivo extraído quando monetário. Para boleto bancário com valor aberto (zero) ou
+            arrecadação com valor de referência (7/9), simular R$ 100,00. Valor efetivo de arrecadação zero é inválido.
+          example: 300.0
+        vencimento:
+          type: string
+          format: date
+          nullable: true
+          description: 'Bancário: fator 1000–9999 interpretado no ciclo de 22/02/2025; null sem fator, fora do recorte
+            ou para arrecadação.'
+          example: '2026-12-20'
+        origemDados:
+          type: object
+          additionalProperties: false
+          required:
+          - beneficiario
+          - valor
+          - vencimento
+          properties:
+            beneficiario:
+              type: string
+              enum:
+              - SIMULADO
+            valor:
+              type: string
+              enum:
+              - EXTRAIDO
+              - SIMULADO
+            vencimento:
+              type: string
+              enum:
+              - EXTRAIDO
+              - NAO_DISPONIVEL
+          description: Origem de cada dado. Vencimento null corresponde a NAO_DISPONIVEL; data presente segue o
+            fator no ciclo assumido.
+    PagamentoRequest:
+      type: object
+      required:
+      - codigo
+      - contaId
+      additionalProperties: false
+      properties:
+        codigo:
+          $ref: '#/components/schemas/CodigoBoleto'
+        contaId:
+          type: string
+          format: uuid
+          description: Identificador da conta simulada.
+    SagaStatus:
+      type: string
+      enum:
+      - RECEBIDO
+      - VALIDADO
+      - SALDO_RESERVADO
+      - LIQUIDACAO_ENVIADA
+      - LIQUIDADO
+      - CONCLUIDO
+      - REJEITADO
+      - COMPENSANDO
+      - COMPENSADO
+      description: CONCLUIDO, REJEITADO e COMPENSADO são terminais. SALDO_RESERVADO é preservado no histórico; LIQUIDACAO_ENVIADA
+        significa intenção durável de SettlePayment no Outbox, não ACK nem liquidação efetiva. Timeout/resultado
+        incerto e esgotamento de retries mantêm o estado não terminal até resolução segura.
+    PagamentoAceito:
+      type: object
+      required:
+      - sagaId
+      - status
+      - createdAt
+      properties:
+        sagaId:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum:
+          - RECEBIDO
+        createdAt:
+          type: string
+          format: date-time
+    PagamentoResumo:
+      type: object
+      required:
+      - sagaId
+      - status
+      - createdAt
+      properties:
+        sagaId:
+          type: string
+          format: uuid
+        status:
+          $ref: '#/components/schemas/SagaStatus'
+        createdAt:
+          type: string
+          format: date-time
+    SagaStep:
+      type: object
+      required:
+      - step
+      - status
+      properties:
+        step:
+          type: string
+          enum:
+          - VALIDAR
+          - RESERVAR
+          - LIQUIDAR
+          - CONFIRMAR
+          - LIBERAR
+        status:
+          type: string
+          enum:
+          - PENDENTE
+          - EXECUTANDO
+          - SUCESSO
+          - FALHA
+        failureReason:
+          type: string
+          nullable: true
+          description: Motivo definitivo ou técnico específico da etapa, sem dados sensíveis; null na ausência.
+    PagamentoStatus:
+      type: object
+      required:
+      - sagaId
+      - status
+      - valor
+      - currentStep
+      - failureReason
+      - steps
+      - recoveryRequired
+      properties:
+        sagaId:
+          type: string
+          format: uuid
+        status:
+          $ref: '#/components/schemas/SagaStatus'
+        valor:
+          type: number
+          nullable: true
+          minimum: 0
+          exclusiveMinimum: true
+          multipleOf: 0.01
+          description: Null enquanto o valor não tiver sido determinado.
+        currentStep:
+          type: integer
+          enum:
+          - 1
+          - 2
+          - 3
+          - 4
+          - 5
+          description: Step atual ou último executado em estado terminal. 1 VALIDAR, 2 RESERVAR, 3 LIQUIDAR, 4 CONFIRMAR,
+            5 LIBERAR.
+        failureReason:
+          type: string
+          nullable: true
+          description: Motivo definitivo de negócio ou condição técnica pendente. Em COMPENSANDO/COMPENSADO preservar
+            a causa definitiva da liquidação; motivo técnico adicional fica no step. Null na ausência de motivo.
+        steps:
+          type: array
+          items:
+            $ref: '#/components/schemas/SagaStep'
+        recoveryRequired:
+          type: boolean
+          description: True quando o step corrente requer intervenção controlada por suspensão ou esgotamento do
+            ciclo; não torna a Saga terminal.
+    ProblemDetail:
+      type: object
+      description: Estrutura Problem Details (RFC 9457), com extensão code.
+      required:
+      - type
+      - title
+      - status
+      - detail
+      - code
+      properties:
+        type:
+          type: string
+          default: about:blank
+        title:
+          type: string
+        status:
+          type: integer
+          minimum: 400
+          maximum: 599
+        detail:
+          type: string
+        instance:
+          type: string
+        code:
+          type: string
